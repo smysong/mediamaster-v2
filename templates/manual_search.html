@@ -51,14 +51,14 @@
 
 <script>
     // 日志变量声明
-    let logWindow = null;
-    let progressInterval = null;
-    let currentTaskId = null;
+    var logWindow = null;
+    var progressInterval = null;
+    var currentTaskId = null;
     // 从模板获取 TMDB API 密钥
-    const tmdbApiKey = "{{ tmdb_api_key }}";
+    var tmdbApiKey = "{{ tmdb_api_key }}";
 
     // 在页面加载完成后检查URL参数并自动执行搜索
-    document.addEventListener('DOMContentLoaded', function() {
+    function initManualSearchPage() {
         // 检查URL参数并自动执行搜索
         const urlParams = new URLSearchParams(window.location.search);
         let title = urlParams.get('title');
@@ -80,7 +80,12 @@
                 createAndTriggerSearch(title, year, type, tmdbId, season);
             }, 500);
         }
-    });
+    }
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', initManualSearchPage);
+    } else {
+        initManualSearchPage();
+    }
 
     // 新增函数：创建搜索结果项并触发资源搜索
     function createAndTriggerSearch(title, year, type, tmdbId, season) {
@@ -184,10 +189,10 @@
     }
 
     // 存储当前正在处理的电视剧信息
-    let currentTvInfo = null;
+    var currentTvInfo = null;
 
     // 存储电视剧的季信息
-    let tvSeasonsCache = {};
+    var tvSeasonsCache = {};
 
     document.getElementById('search-form').addEventListener('submit', function(event) {
         event.preventDefault();

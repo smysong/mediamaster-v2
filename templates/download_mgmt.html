@@ -54,11 +54,31 @@
                     </div>
                 </div>
 
+                <!-- 任务选择工具条 -->
+                <div class="dl-list-toolbar">
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" id="dlSelectAll">
+                        <label class="form-check-label" for="dlSelectAll">全选</label>
+                    </div>
+                    <span class="text-muted small" id="dlSelectedInfo">已选 0 项</span>
+                </div>
+
                 <!-- 显示任务列表 -->
                 <div class="mb-3">
                     <div id="taskList" class="task-list">
                         <!-- 动态填充 -->
                     </div>
+                </div>
+
+                <!-- 任务分页 -->
+                <div class="dl-pagination" id="dlPagination" style="display: none;">
+                    <button type="button" class="btn btn-sm btn-outline-secondary" id="dlPrevPage">
+                        <i class="bi bi-chevron-left"></i> 上一页
+                    </button>
+                    <span class="text-muted small" id="dlPageInfo"></span>
+                    <button type="button" class="btn btn-sm btn-outline-secondary" id="dlNextPage">
+                        下一页 <i class="bi bi-chevron-right"></i>
+                    </button>
                 </div>
             </div>
         </div>
@@ -118,9 +138,95 @@
 </div>
 
 <script>
-    let sessionId = ''; // 用于存储传输会话ID
-    const refreshInterval = 5000; // 每5秒刷新一次
-    const backendUrl = '/api/download'; // 后端统一接口
+    var sessionId = ''; // 用于存储传输会话ID
+    var refreshInterval = 5000; // 每5秒刷新一次
+    var backendUrl = '/api/download'; // 后端统一接口
+
+    // 任务列表状态
+    var allTorrents = [];
+    var selectedIds = new Set();
+    var dlPage = 1;
+    var DL_PAGE_SIZE = 10;
+
+    function currentPageTorrents() {
+        var start = (dlPage - 1) * DL_PAGE_SIZE;
+        return allTorrents.slice(start, start + DL_PAGE_SIZE);
+    }
+
+    function updateSelectionUI() {
+        var info = document.getElementById('dlSelectedInfo');
+        if (info) info.textContent = '已选 ' + selectedIds.size + ' 项';
+
+        var selectAll = document.getElementById('dlSelectAll');
+        if (!selectAll) return;
+        var pageItems = currentPageTorrents();
+        var selectedOnPage = pageItems.filter(function (t) {
+            return selectedIds.has(String(t.id));
+        }).length;
+        selectAll.checked = pageItems.length > 0 && selectedOnPage === pageItems.length;
+        selectAll.indeterminate = selectedOnPage > 0 && selectedOnPage < pageItems.length;
+    }
+
+    function renderTorrentPage() {
+        var list = document.getElementById('taskList');
+        if (!list) return;
+        list.innerHTML = '';
+
+        if (allTorrents.length === 0) {
+            list.innerHTML = `<div class="text-center text-muted py-4">当前暂无下载任务</div>`;
+            var pagination = document.getElementById('dlPagination');
+            if (pagination) pagination.style.display = 'none';
+            updateSelectionUI();
+            return;
+        }
+
+        var totalPages = Math.max(1, Math.ceil(allTorrents.length / DL_PAGE_SIZE));
+        if (dlPage > totalPages) dlPage = totalPages;
+
+        currentPageTorrents().forEach(function (torrent) {
+            var id = String(torrent.id);
+            var isSelected = selectedIds.has(id);
+            var taskItem = document.createElement('div');
+            taskItem.className = `dl-item ${isSelected ? 'selected' : ''}`;
+            taskItem.setAttribute('data-id', id);
+            taskItem.onclick = function () { toggleSelection(id); };
+            var pct = (torrent.percentDone * 100).toFixed(1);
+            taskItem.innerHTML = `
+                <div class="dl-name">${torrent.name}</div>
+                <div class="dl-progress"><div class="dl-progress-fill" style="width:${pct}%"></div></div>
+                <div class="dl-meta">
+                    <span class="dl-meta-item dl-status-${getStatusColor(torrent.status)}"><span class="dl-label">状态</span>${getStatusText(torrent.status)}</span>
+                    <span class="dl-meta-item dl-status-${getStatusColor(torrent.status)}"><span class="dl-label">下载</span>${formatSpeed(torrent.rateDownload)}</span>
+                    <span class="dl-meta-item dl-status-${getStatusColor(torrent.status)}"><span class="dl-label">上传</span>${formatSpeed(torrent.rateUpload)}</span>
+                    <span class="dl-meta-item dl-pct dl-status-${getStatusColor(torrent.status)}">${pct}%</span>
+                </div>
+            `;
+            list.appendChild(taskItem);
+        });
+
+        var pagination = document.getElementById('dlPagination');
+        var pageInfo = document.getElementById('dlPageInfo');
+        if (pagination) pagination.style.display = totalPages > 1 ? 'flex' : 'none';
+        if (pageInfo) {
+            pageInfo.textContent = '第 ' + dlPage + ' / ' + totalPages + ' 页，共 ' + allTorrents.length + ' 个任务';
+        }
+        var prev = document.getElementById('dlPrevPage');
+        var next = document.getElementById('dlNextPage');
+        if (prev) prev.disabled = dlPage <= 1;
+        if (next) next.disabled = dlPage >= totalPages;
+        updateSelectionUI();
+    }
+
+    // 更新任务列表显示
+    function updateTorrentList(torrents) {
+        allTorrents = torrents || [];
+        // 清理已经不存在任务的选中状态
+        var existing = new Set(allTorrents.map(function (t) { return String(t.id); }));
+        selectedIds.forEach(function (id) {
+            if (!existing.has(id)) selectedIds.delete(id);
+        });
+        renderTorrentPage();
+    }
 
     // 获取所有下载任务
     async function getTorrents() {
@@ -139,37 +245,32 @@
         }
     }
 
-    // 更新任务列表显示
-    function updateTorrentList(torrents) {
-        const list = document.getElementById('taskList');
-        list.innerHTML = ''; // 清空现有内容
-
-        if (torrents.length === 0) {
-            // 任务列表为空时显示提示
-            list.innerHTML = `<div class="text-center text-muted py-4">当前暂无下载任务</div>`;
-            return;
+    // 全选当前页
+    document.getElementById('dlSelectAll').addEventListener('change', function () {
+        var pageItems = currentPageTorrents();
+        if (this.checked) {
+            pageItems.forEach(function (t) { selectedIds.add(String(t.id)); });
+        } else {
+            pageItems.forEach(function (t) { selectedIds.delete(String(t.id)); });
         }
+        renderTorrentPage();
+    });
 
-        torrents.forEach(torrent => {
-            const isSelected = localStorage.getItem(`selectedTorrent_${torrent.id}`) === 'true';
-            const taskItem = document.createElement('div');
-            taskItem.className = `dl-item ${isSelected ? 'selected' : ''}`;
-            taskItem.setAttribute('data-id', torrent.id);
-            taskItem.onclick = () => toggleSelection(torrent.id, taskItem);
-            const pct = (torrent.percentDone * 100).toFixed(1);
-            taskItem.innerHTML = `
-                <div class="dl-name">${torrent.name}</div>
-                <div class="dl-progress"><div class="dl-progress-fill" style="width:${pct}%"></div></div>
-                <div class="dl-meta">
-                    <span class="dl-meta-item dl-status-${getStatusColor(torrent.status)}"><span class="dl-label">状态</span>${getStatusText(torrent.status)}</span>
-                    <span class="dl-meta-item dl-status-${getStatusColor(torrent.status)}"><span class="dl-label">下载</span>${formatSpeed(torrent.rateDownload)}</span>
-                    <span class="dl-meta-item dl-status-${getStatusColor(torrent.status)}"><span class="dl-label">上传</span>${formatSpeed(torrent.rateUpload)}</span>
-                    <span class="dl-meta-item dl-pct dl-status-${getStatusColor(torrent.status)}">${pct}%</span>
-                </div>
-            `;
-            list.appendChild(taskItem);
-        });
-    }
+    // 分页
+    document.getElementById('dlPrevPage').addEventListener('click', function () {
+        if (dlPage > 1) {
+            dlPage -= 1;
+            renderTorrentPage();
+        }
+    });
+
+    document.getElementById('dlNextPage').addEventListener('click', function () {
+        var totalPages = Math.max(1, Math.ceil(allTorrents.length / DL_PAGE_SIZE));
+        if (dlPage < totalPages) {
+            dlPage += 1;
+            renderTorrentPage();
+        }
+    });
 
     // 格式化速度
     function formatSpeed(speed) {
@@ -225,17 +326,20 @@
     }
 
     // 切换任务选择状态
-    function toggleSelection(torrentId, taskItem) {
-        const isSelected = !taskItem.classList.contains('selected');
-        taskItem.classList.toggle('selected', isSelected);
-        localStorage.setItem(`selectedTorrent_${torrentId}`, isSelected);
+    function toggleSelection(torrentId) {
+        var id = String(torrentId);
+        if (selectedIds.has(id)) {
+            selectedIds.delete(id);
+        } else {
+            selectedIds.add(id);
+        }
+        renderTorrentPage();
     }
 
     // 执行批量操作（启动、暂停、删除）
     function performBulkAction(action) {
-        const selectedIds = Array.from(document.querySelectorAll('.dl-item.selected')).map(item => item.getAttribute('data-id'));
-        // console.log("执行操作:", action, "选中的任务ID:", selectedIds); // 添加调试日志
-        if (selectedIds.length === 0) {
+        const ids = Array.from(selectedIds);
+        if (ids.length === 0) {
             showToast('没有选中任务');
             return;
         }
@@ -243,17 +347,16 @@
         fetch(`${backendUrl}/${action}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ids: selectedIds })
+            body: JSON.stringify({ ids: ids })
         }).then(response => {
-            // console.log("后端响应:", response.status, response.statusText); // 添加调试日志
             if (response.ok) {
                 showToast(`已${action === 'start' ? '启动' : action === 'pause' ? '暂停' : '删除'}选中任务`);
+                selectedIds.clear();
                 getTorrents(); // 刷新任务列表
             } else {
                 showToast(`${action === 'start' ? '启动' : action === 'pause' ? '暂停' : '删除'}任务失败，请重试`);
             }
         }).catch(error => {
-            // console.error("操作失败:", error); // 添加调试日志
             showToast('操作失败，请重试')
         });
     }
@@ -324,8 +427,8 @@
 
     // 复制选中的磁力链接
     async function copySelectedMagnetLinks() {
-        const selectedIds = Array.from(document.querySelectorAll('.dl-item.selected')).map(item => item.getAttribute('data-id'));
-        if (selectedIds.length === 0) {
+        const ids = Array.from(selectedIds);
+        if (ids.length === 0) {
             showToast('没有选中任务');
             return;
         }
@@ -335,7 +438,7 @@
             const response = await fetch(`${backendUrl}/get-magnet-links`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ ids: selectedIds })
+                body: JSON.stringify({ ids: ids })
             });
 
             if (!response.ok) {
@@ -489,12 +592,12 @@
     }
 
     // 初始化
-    document.addEventListener('DOMContentLoaded', function() {
+    function initDownloadPage() {
         setInterval(getTorrents, refreshInterval);
         getTorrents();
         
         // 添加开关事件监听器
-        const switchElement = document.getElementById('deleteWithFilesSwitch');
+        var switchElement = document.getElementById('deleteWithFilesSwitch');
         if (switchElement) {
             switchElement.addEventListener('change', function() {
                 toggleDeleteWithFilesSetting(this.checked);
@@ -502,16 +605,21 @@
         }
         
         // 添加自动删除已完成任务开关事件监听器
-        const autoDeleteSwitchElement = document.getElementById('autoDeleteCompletedTasksSwitch');
+        var autoDeleteSwitchElement = document.getElementById('autoDeleteCompletedTasksSwitch');
         if (autoDeleteSwitchElement) {
             autoDeleteSwitchElement.addEventListener('change', function() {
                 toggleAutoDeleteCompletedTasksSetting(this.checked);
             });
         }
-    });
+    }
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', initDownloadPage);
+    } else {
+        initDownloadPage();
+    }
 
     // 存储所有任务数据
-    let torrents = [];
+    var torrents = [];
 </script>
 {% else %}
 <p>下载管理功能未启用，请在系统设置中启用下载管理并配置下载器相关参数</p>

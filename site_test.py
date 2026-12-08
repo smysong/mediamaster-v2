@@ -20,6 +20,18 @@ import shutil
 # 导入新的验证码处理模块
 from captcha_handler import CaptchaHandler
 
+# 共享 HTTP 客户端（站点检测的快速路径）
+from site_http import (
+    SiteHttpClient,
+    SiteHttpError,
+    probe_bt0_site,
+    probe_btys_site,
+    probe_cloudflare_site,
+    probe_discuz_site,
+    probe_generic_site,
+    probe_gy_site,
+)
+
 # 配置日志
 os.makedirs("/tmp/log", exist_ok=True)
 logging.basicConfig(
@@ -32,12 +44,19 @@ logging.basicConfig(
 )
 
 class SiteTester:
+    # 可用纯 HTTP 探测的站点：无需启动 chromedriver
+    HTTP_PROBE_SITES = {"BTHD", "HDTV", "BT0", "BTYS", "GY", "BTSJ6", "1LOU"}
+    # 需要浏览器（Cloudflare 挑战）的站点
+    BROWSER_SITES = {"SeedHub"}
+
     def __init__(self, db_path=None):
         self.db_path = db_path
         self.driver = None
         self.sites = {}
         self.captcha_handler = None
         self.chromedriver_path = ""
+        self.config = {}
+        self.ocr_api_key = ""
         if not self.db_path:
             self.db_path = os.environ.get("DB_PATH") or os.environ.get("DATABASE") or '/config/data.db'
         
@@ -139,7 +158,14 @@ class SiteTester:
         try:
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
-                
+
+                # 读取全部配置，供 HTTP 客户端复用（超时、UA 等）
+                try:
+                    cursor.execute('SELECT OPTION, VALUE FROM CONFIG')
+                    self.config = {row[0]: row[1] for row in cursor.fetchall() if row[0]}
+                except sqlite3.Error:
+                    self.config = {}
+
                 # 读取站点配置
                 sites_config = {
                     "BTHD": {
@@ -206,7 +232,22 @@ class SiteTester:
                     logging.info("OCR API密钥加载成功")
                 else:
                     logging.warning("未找到OCR API密钥配置！")
-                    
+
+                # 读取各站点登录凭据，供 HTTP 探测使用
+                credential_map = {
+                    "BTHD": ("bt_login_username", "bt_login_password"),
+                    "HDTV": ("bt_login_username", "bt_login_password"),
+                    "GY": ("gy_login_username", "gy_login_password"),
+                }
+                for site_name, site_info in self.sites.items():
+                    options = credential_map.get(site_name)
+                    if not options:
+                        continue
+                    for option, field in zip(options, ("username", "password")):
+                        cursor.execute('SELECT VALUE FROM CONFIG WHERE OPTION = ?', (option,))
+                        row = cursor.fetchone()
+                        site_info[field] = (row[0] if row and row[0] else "") or ""
+
             logging.info(f"加载了 {len(self.sites)} 个站点配置")
             return self.sites
             
@@ -214,8 +255,57 @@ class SiteTester:
             logging.error(f"数据库加载配置错误: {e}")
             return {}
 
+    def _http_probe_site(self, site_name, site_config):
+        """使用纯 HTTP 探测站点，无需启动浏览器。"""
+        base_url = site_config["base_url"]
+        keyword = site_config.get("keyword", "")
+        username = site_config.get("username", "")
+        password = site_config.get("password", "")
+        client = SiteHttpClient(self.config, site_name.lower())
+
+        if site_name in ("BTHD", "HDTV"):
+            return probe_discuz_site(client, base_url, keyword, username, password)
+        if site_name == "BTYS":
+            return probe_btys_site(client, base_url, keyword)
+        if site_name == "BT0":
+            return probe_bt0_site(client, base_url, keyword)
+        if site_name == "GY":
+            return probe_gy_site(client, base_url, username, password)
+        if site_name == "SeedHub":
+            return probe_cloudflare_site(client, base_url, keyword)
+        return probe_generic_site(client, base_url, keyword)
+
     def test_site(self, site_name, site_config):
         """测试单个站点"""
+        # 可用纯 HTTP 访问的站点走快速路径，避免启动 chromedriver
+        if site_name in self.HTTP_PROBE_SITES:
+            try:
+                logging.info(f"开始测试站点 {site_name}: {site_config['base_url']} (HTTP 探测)")
+                detail = self._http_probe_site(site_name, site_config)
+                logging.info(f"站点 {site_name} HTTP 探测正常: {detail}")
+                return True
+            except SiteHttpError as e:
+                logging.error(f"站点 {site_name} HTTP 探测失败: {e}")
+                return False
+            except Exception as e:
+                logging.error(f"站点 {site_name} HTTP 探测过程中发生未知错误: {e}")
+                return False
+
+        # SeedHub 等受 Cloudflare 保护的站点：先用 HTTP 快速判定。
+        # 被 Cloudflare 拦截时说明站点对当前网络不可直连，直接判异常，
+        # 不再启动浏览器等待验证码（会长时间占用检测流程）。
+        if site_name in self.BROWSER_SITES:
+            try:
+                detail = self._http_probe_site(site_name, site_config)
+                logging.info(f"站点 {site_name} HTTP 探测正常: {detail}")
+                return True
+            except SiteHttpError as e:
+                logging.warning(f"站点 {site_name} HTTP 快速判定失败: {e}")
+                return False
+            except Exception as e:
+                logging.warning(f"站点 {site_name} HTTP 快速判定异常: {e}")
+                return False
+
         # 对于BTHD和HDTV使用登录URL，其他站点使用基础URL
         if "login_url" in site_config:
             url = site_config["login_url"]
@@ -284,34 +374,35 @@ class SiteTester:
     def run_tests(self):
         """运行所有站点测试"""
         results = {}
-        
+
         try:
-            # 初始化WebDriver
-            self.setup_webdriver()
-            
             # 加载站点配置
             self.load_sites_config()
-            
+
             if not self.sites:
                 logging.error("未加载到任何站点配置")
                 return results
-                
-            # 测试每个站点，设置3分钟(180秒)超时
+
+            # 所有站点均可通过 HTTP 探测，无需启动 WebDriver
+            logging.info("所有站点均使用 HTTP 探测，无需启动 WebDriver")
+
+            # 测试每个站点，统一使用较短超时
             for site_name, site_config in self.sites.items():
                 try:
-                    result = self._test_site_with_timeout(site_name, site_config, timeout_seconds=180)
+                    result = self._test_site_with_timeout(site_name, site_config,
+                                                          timeout_seconds=60)
                     results[site_name] = result
                     # 添加短暂延迟避免请求过于频繁
                     time.sleep(2)
                 except Exception as e:
                     logging.error(f"测试站点 {site_name} 时发生错误: {e}")
                     results[site_name] = False
-                    
+
         except Exception as e:
             logging.error(f"运行测试时发生错误: {e}")
         finally:
             self.close_driver()
-            
+
         return results
 
     def close_driver(self):

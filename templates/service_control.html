@@ -134,7 +134,7 @@
 
 <script>
 // 服务映射关系 - 将服务名称映射到进程文件名
-const serviceProcessMap = {
+var serviceProcessMap = {
     'scan_media': 'scan_media.py',
     'subscr': 'subscr.py',
     'check_subscr': 'check_subscr.py',
@@ -149,24 +149,32 @@ const serviceProcessMap = {
 };
 
 // 定时器变量
-let statusUpdateInterval = null;
+var statusUpdateInterval = null;
 
 // 页面加载完成后自动刷新服务状态
-document.addEventListener('DOMContentLoaded', function() {
+function initServicePage() {
     refreshServiceStatus();
     // 每3秒自动更新一次服务状态
     startAutoRefresh();
-});
+}
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initServicePage);
+} else {
+    initServicePage();
+}
 
 // 页面隐藏时停止自动刷新，显示时恢复刷新
-document.addEventListener('visibilitychange', function() {
-    if (document.hidden) {
-        stopAutoRefresh();
-    } else {
-        refreshServiceStatus();
-        startAutoRefresh();
-    }
-});
+if (!window.__serviceVisibilityBound) {
+    window.__serviceVisibilityBound = true;
+    document.addEventListener('visibilitychange', function() {
+        if (document.hidden) {
+            stopAutoRefresh();
+        } else if (document.querySelector('.status-indicator')) {
+            refreshServiceStatus();
+            startAutoRefresh();
+        }
+    });
+}
 
 // 开始自动刷新
 function startAutoRefresh() {

@@ -407,6 +407,237 @@ class MediaIndexer:
         
         return basic_match or no_space_match
 
+    def _gy_http_size(self, raw_size, details):
+        """规范化 HTTP 接口返回的资源大小，失败时沿用标题解析结果。"""
+        size_text = str(raw_size or "").strip()
+        if size_text:
+            size_match = re.search(r'(\d+\.?\d*)\s*(GB|MB|TB)', size_text, re.IGNORECASE)
+            if size_match:
+                return f"{size_match.group(1)} {size_match.group(2).upper()}"
+            logging.debug(f"无法解析 HTTP 资源大小: {size_text}")
+        return details.get("size", "未知大小")
+
+    def _gy_http_popularity(self, raw_popularity):
+        """将 HTTP 接口返回的热度数据转换为整数。"""
+        if isinstance(raw_popularity, int):
+            return raw_popularity
+        popularity_text = str(raw_popularity or "").strip()
+        return int(popularity_text) if popularity_text.isdigit() else 0
+
+    def _gy_http_candidates(self, client, base_url, keyword, target_title, target_year):
+        """通过 HTTP 搜索并筛选与标题/年份匹配的候选资源。"""
+        from site_http import gy_search
+
+        results = gy_search(client, base_url, keyword)
+        logging.debug(f"HTTP 搜索 '{keyword}' 返回 {len(results)} 个候选")
+        candidates = []
+        for result in results:
+            raw_title = str(result.get("title") or "")
+            title_match = re.match(r"(.+?)\s*\((\d{4})\)", raw_title)
+            if title_match:
+                title = title_match.group(1).strip()
+                year = title_match.group(2)
+            else:
+                title = raw_title.strip()
+                year = str(result.get("year") or "")
+            chinese_title = ""
+            chinese_chars = re.findall(r'[\u4e00-\u9fff]+', title)
+            if chinese_chars:
+                chinese_title = ''.join(chinese_chars)
+            if not self.is_title_match(target_title, title, chinese_title):
+                continue
+            if target_year and str(target_year) != year:
+                logging.debug(f"HTTP 候选年份不匹配: {title} ({year}) != {target_year}")
+                continue
+            logging.info(f"HTTP 找到匹配项: {title} ({year})")
+            candidates.append(result)
+        return candidates
+
+    def _collect_movie_http(self, client, base_url, item):
+        """使用 HTTP 接口收集单部电影的资源索引。"""
+        from site_http import gy_resources
+
+        candidates = self._gy_http_candidates(
+            client, base_url, item['标题'], item['标题'], item['年份']
+        )
+        if not candidates:
+            logging.info(f"HTTP 未找到匹配的电影: {item['标题']} ({item['年份']})")
+            return 0
+
+        categorized_results = {
+            "首选分辨率": [],
+            "备选分辨率": [],
+            "其他分辨率": []
+        }
+        preferred_resolution = self.config.get('preferred_resolution', "未知分辨率")
+        fallback_resolution = self.config.get('fallback_resolution', "未知分辨率")
+        exclude_keywords_str = self.config.get("resources_exclude_keywords", "")
+        exclude_keywords = [kw.strip() for kw in exclude_keywords_str.split(',') if kw.strip()] if exclude_keywords_str else []
+
+        resource_count = 0
+        for candidate in candidates:
+            rows = gy_resources(client, base_url, candidate.get('dir', ''), candidate.get('id', ''))
+            logging.info(f"HTTP 电影资源: {candidate.get('title')} 找到 {len(rows)} 个资源项")
+            for row in rows:
+                resource_title = str(row.get('title') or '').strip()
+                if not resource_title:
+                    continue
+                if any(keyword.strip() in resource_title for keyword in exclude_keywords):
+                    logging.info(f"跳过包含排除关键词的资源: {resource_title}")
+                    continue
+                details = self.extract_details_movie(resource_title)
+                resource_size = self._gy_http_size(row.get('size'), details)
+                if resource_size != "未知大小":
+                    details["size"] = resource_size
+                resolution = details["resolution"]
+                logging.debug(f"HTTP 资源解析 - 标题: {resource_title}, 分辨率: {resolution}, 详细信息: {details}")
+                result_item = {
+                    "title": resource_title,
+                    "link": row.get('link', ''),
+                    "resolution": resolution,
+                    "audio_tracks": details["audio_tracks"],
+                    "subtitles": details["subtitles"],
+                    "size": details["size"],
+                    "popularity": self._gy_http_popularity(row.get('popularity'))
+                }
+                if resolution == preferred_resolution:
+                    categorized_results["首选分辨率"].append(result_item)
+                elif resolution == fallback_resolution:
+                    categorized_results["备选分辨率"].append(result_item)
+                else:
+                    categorized_results["其他分辨率"].append(result_item)
+                resource_count += 1
+
+        if resource_count:
+            logging.debug(f"HTTP 电影分类结果: {categorized_results}")
+            self.save_results_to_json(
+                title=item['标题'],
+                year=item['年份'],
+                categorized_results=categorized_results
+            )
+        else:
+            logging.info(f"HTTP 电影未获得有效资源: {item['标题']} ({item['年份']})")
+        return resource_count
+
+    def _collect_tvshow_http(self, client, base_url, item):
+        """使用 HTTP 接口收集单个电视节目的资源索引。"""
+        from site_http import gy_resources
+
+        candidates = self._gy_http_candidates(
+            client, base_url, item['剧集'], item['剧集'], item['年份']
+        )
+        if not candidates:
+            logging.info(f"HTTP 未找到匹配的电视节目: {item['剧集']} ({item['年份']})")
+            return 0
+
+        categorized_results = {
+            "首选分辨率": {
+                "单集": [],
+                "集数范围": [],
+                "全集": []
+            },
+            "备选分辨率": {
+                "单集": [],
+                "集数范围": [],
+                "全集": []
+            },
+            "其他分辨率": {
+                "单集": [],
+                "集数范围": [],
+                "全集": []
+            }
+        }
+        preferred_resolution = self.config.get('preferred_resolution', "未知分辨率")
+        fallback_resolution = self.config.get('fallback_resolution', "未知分辨率")
+        exclude_keywords_str = self.config.get("resources_exclude_keywords", "")
+        exclude_keywords = [kw.strip() for kw in exclude_keywords_str.split(',') if kw.strip()] if exclude_keywords_str else []
+
+        resource_count = 0
+        for candidate in candidates:
+            rows = gy_resources(client, base_url, candidate.get('dir', ''), candidate.get('id', ''))
+            logging.info(f"HTTP 剧集资源: {candidate.get('title')} 找到 {len(rows)} 个资源项")
+            for row in rows:
+                resource_title = str(row.get('title') or '').strip()
+                if not resource_title:
+                    continue
+                if any(keyword.strip() in resource_title for keyword in exclude_keywords):
+                    logging.debug(f"跳过包含排除关键词的资源: {resource_title}")
+                    continue
+                details = self.extract_details_tvshow(resource_title)
+                episode_type = details["episode_type"]
+                if episode_type == "未知集数":
+                    logging.warning(f"跳过未知集数的资源: {resource_title}")
+                    continue
+                resource_size = self._gy_http_size(row.get('size'), details)
+                if resource_size != "未知大小":
+                    details["size"] = resource_size
+                resolution = details["resolution"]
+                logging.debug(f"HTTP 资源解析 - 标题: {resource_title}, 分辨率: {resolution}, 类型: {episode_type}, 详细信息: {details}")
+                result_item = {
+                    "title": resource_title,
+                    "link": row.get('link', ''),
+                    "resolution": resolution,
+                    "start_episode": details["start_episode"],
+                    "end_episode": details["end_episode"],
+                    "size": details["size"],
+                    "popularity": self._gy_http_popularity(row.get('popularity'))
+                }
+                if resolution == preferred_resolution:
+                    categorized_results["首选分辨率"][episode_type].append(result_item)
+                elif resolution == fallback_resolution:
+                    categorized_results["备选分辨率"][episode_type].append(result_item)
+                else:
+                    categorized_results["其他分辨率"][episode_type].append(result_item)
+                resource_count += 1
+
+        if resource_count:
+            logging.debug(f"HTTP 剧集分类结果: {categorized_results}")
+            self.save_results_to_json(
+                title=item['剧集'],
+                year=item['年份'],
+                categorized_results=categorized_results,
+                season=item['季']
+            )
+        else:
+            logging.info(f"HTTP 剧集未获得有效资源: {item['剧集']} ({item['年份']})")
+        return resource_count
+
+    def search_http_index(self, all_movie_info, all_tv_info):
+        """尝试纯 HTTP 快速路径建立索引，成功返回 True，否则回退 Selenium。"""
+        if not all_movie_info and not all_tv_info:
+            return False
+        base_url = (self.config.get("gy_base_url") or "").strip()
+        username = self.config.get("gy_login_username", "")
+        password = self.config.get("gy_login_password", "")
+        if not base_url or not username or not password:
+            logging.info("HTTP 快速路径配置不完整，回退 Selenium")
+            return False
+        try:
+            from site_http import SiteHttpClient, gy_prepare
+
+            client = SiteHttpClient(self.config, 'gy')
+            gy_prepare(client, base_url, username, password)
+            logging.info("HTTP 快速路径会话准备完成")
+        except Exception as e:
+            logging.warning(f"HTTP 快速路径初始化失败，回退 Selenium: {e}")
+            return False
+
+        try:
+            resource_count = 0
+            for item in all_movie_info:
+                resource_count += self._collect_movie_http(client, base_url, item)
+            for item in all_tv_info:
+                resource_count += self._collect_tvshow_http(client, base_url, item)
+        except Exception as e:
+            logging.warning(f"HTTP 快速路径搜索失败，回退 Selenium: {e}")
+            return False
+
+        if resource_count == 0:
+            logging.info("HTTP 快速路径未获得任何资源，回退 Selenium")
+            return False
+        logging.info(f"HTTP 快速路径完成，共索引 {resource_count} 个资源项")
+        return True
+
     def search_movie(self, search_url, all_movie_info):
         """搜索电影并保存索引"""
         for item in all_movie_info:
@@ -1071,6 +1302,11 @@ class MediaIndexer:
             logging.error("用户名和密码为系统默认值，程序将不会继续运行，请在系统设置中配置有效的用户名和密码！")
             exit(0)
 
+        # 优先尝试纯 HTTP 快速路径，成功则无需启动 Chrome
+        if self.search_http_index(all_movie_info, all_tv_info):
+            logging.info("HTTP 快速路径完成索引，跳过 Selenium 登录与搜索")
+            return
+
         # 初始化WebDriver
         self.setup_webdriver()
 
@@ -1129,6 +1365,34 @@ if __name__ == "__main__":
             logging.error("用户名和密码为系统默认值，程序将不会继续运行，请在系统设置中配置有效的用户名和密码！")
             exit(0)
 
+        # 准备手动搜索的媒体信息
+        movie_info = []
+        tv_info = []
+        if args.type == "movie":
+            if args.title:
+                # 确保年份为字符串类型
+                movie_info = [{"标题": args.title, "年份": str(args.year)}]
+            else:
+                logging.error("手动搜索电影模式需要提供 --title 参数")
+        elif args.type == "tv":
+            if args.title:
+                # 确保缺失集数为列表类型
+                tv_info = [{
+                    "剧集": args.title,
+                    "年份": str(args.year),
+                    "季": str(args.season) if args.season else "",
+                    "缺失集数": [ep.strip() for ep in args.episodes.split(",")] if args.episodes else []
+                }]
+            else:
+                logging.error("手动搜索电视节目模式需要提供 --title 参数")
+        else:
+            logging.error("手动搜索模式需要指定 --type 参数为 movie 或 tv")
+
+        # 优先尝试纯 HTTP 快速路径，成功则无需启动 Chrome
+        if (movie_info or tv_info) and indexer.search_http_index(movie_info, tv_info):
+            logging.info("HTTP 快速路径完成索引，跳过 Selenium 登录与搜索")
+            exit(0)
+
         # 初始化 WebDriver
         indexer.setup_webdriver()
     
@@ -1142,27 +1406,10 @@ if __name__ == "__main__":
         indexer.login_gy_site(indexer.config["gy_login_username"], indexer.config["gy_login_password"])
     
         # 执行手动搜索
-        if args.type == "movie":
-            if args.title:
-                # 确保年份为字符串类型
-                movie_info = [{"标题": args.title, "年份": str(args.year)}]
-                indexer.search_movie(search_url, movie_info)
-            else:
-                logging.error("手动搜索电影模式需要提供 --title 参数")
-        elif args.type == "tv":
-            if args.title:
-                # 确保缺失集数为列表类型
-                tv_info = [{
-                    "剧集": args.title,
-                    "年份": str(args.year),
-                    "季": str(args.season) if args.season else "",
-                    "缺失集数": [ep.strip() for ep in args.episodes.split(",")] if args.episodes else []
-                }]
-                indexer.search_tvshow(search_url, tv_info)
-            else:
-                logging.error("手动搜索电视节目模式需要提供 --title 参数")
-        else:
-            logging.error("手动搜索模式需要指定 --type 参数为 movie 或 tv")
+        if movie_info:
+            indexer.search_movie(search_url, movie_info)
+        elif tv_info:
+            indexer.search_tvshow(search_url, tv_info)
     
         # 清理工作，关闭浏览器
         indexer.driver.quit()

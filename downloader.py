@@ -20,10 +20,19 @@ import glob
 from captcha_handler import CaptchaHandler
 from pathlib import Path
 import shutil
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse, unquote
+from bs4 import BeautifulSoup
 import html as _html
 import re
 import base64
+
+from site_http import (
+    SiteHttpClient,
+    SiteHttpError,
+    discuz_login,
+    gy_prepare,
+    gy_resources,
+)
 
 from transmission_rpc import Client as TransmissionClient
 from qbittorrentapi import Client as QBittorrentClient, LoginFailed
@@ -100,6 +109,12 @@ def run_task_adder(torrent_path):
         logging.error(f"调用 添加下载器任务程序 失败，文件未找到: {e}")
     except Exception as e:
         logging.error(f"添加下载任务时发生未知错误: {e}")
+
+
+def http_site_supported(site_upper):
+    """站点是否具备 HTTP 下载快速路径；未实现的站点返回 False。"""
+    return str(site_upper or "").strip().upper() in {"BTHD", "HDTV", "BTYS", "GY"}
+
 
 class MediaDownloader:
     def __init__(self, db_path=None):
@@ -1369,6 +1384,399 @@ class MediaDownloader:
         logging.debug("读取缺失的电视节目信息和缺失的集数信息完成")
         return all_tv_info
 
+    # ------------------------------------------------------------------
+    # HTTP 下载快速路径：成功直接落盘并交给下载器；任何不确定情况抛
+    # SiteHttpError，由调用方记录 warning 后回退原 Selenium 方法。
+    # ------------------------------------------------------------------
+    @staticmethod
+    def http_site_supported(site_upper):
+        return http_site_supported(site_upper)
+
+    def _http_client(self, site_upper):
+        return SiteHttpClient(self.config, str(site_upper).lower())
+
+    @staticmethod
+    def _http_normalized_title(value):
+        return re.sub(r"[\s\-_\[\]()（）.,，。:：'\"·]+", "", str(value or "")).lower()
+
+    def _http_title_matches(self, left, right):
+        """标题匹配：允许一个个标题是另一个的子串，避免大小写/标点差异。"""
+        a = self._http_normalized_title(left)
+        b = self._http_normalized_title(right)
+        if not a or not b:
+            return False
+        if a == b:
+            return True
+        shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+        return len(shorter) >= 8 and shorter in longer
+
+    def _http_download_to_temp(self, client, url, referer=None):
+        """用同一 Session 下载种子到种子目录下的临时文件，返回文件路径。"""
+        parsed = urlparse(url or "")
+        if parsed.scheme not in ("http", "https"):
+            raise SiteHttpError(f"不支持的种子下载链接: {url}")
+
+        download_dir = os.path.abspath(get_default_torrent_dir())
+        os.makedirs(download_dir, exist_ok=True)
+        fd, temp_path = tempfile.mkstemp(prefix=".http_", suffix=".torrent", dir=download_dir)
+        response = None
+        fh = None
+        try:
+            headers = {"Referer": referer} if referer else None
+            response = client.get(url, headers=headers, stream=True)
+            total = 0
+            head = b""
+            fh = os.fdopen(fd, "wb")
+            for chunk in response.iter_content(chunk_size=8192):
+                if not chunk:
+                    continue
+                if not head:
+                    head = chunk[:512]
+                fh.write(chunk)
+                total += len(chunk)
+            fh.close()
+            fh = None
+            # 防止把 HTML 错误页当作种子交给下载器
+            if total == 0 or not (head.startswith(b"d") or b"announce" in head.lower()):
+                raise SiteHttpError(f"下载内容不是有效的种子文件: {url}")
+            logging.info(f"HTTP 种子文件已保存到临时文件: {temp_path}")
+            return temp_path
+        except Exception:
+            if fh is not None:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+            else:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+            raise
+        finally:
+            if response is not None:
+                try:
+                    response.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _http_find_discuz_attachment(html, page_url):
+        """从 Discuz 详情页查找种子附件链接（forum.php?mod=attachment...）。
+
+        Discuz 详情页里同一主题下有多条附件，其中图片类附件链接带
+        ``&nothumb=yes``，并非种子文件；真正的种子附件其锚文本包含
+        ``.torrent``。这里先排除 nothumb 附件，再优先选择带 .torrent
+        的链接，与原 Selenium 实现按锚文本含 "torrent" 的判定一致。
+        """
+        soup = BeautifulSoup(html or "", "html.parser")
+        candidates = []
+        for anchor in soup.select("a[href]"):
+            href = (anchor.get("href") or "").strip()
+            if not href or href.lower().startswith(("javascript:", "#", "mailto:")):
+                continue
+            text = anchor.get_text(" ", strip=True)
+            lowered = href.lower()
+            # 排除图片/缩略图附件，它们不是种子文件
+            if "nothumb=yes" in lowered:
+                continue
+            is_torrent_text = "torrent" in text.lower()
+            is_attachment = ("mod=attachment" in lowered or "aid=" in lowered
+                             or ".torrent" in lowered or "attachment" in lowered)
+            if not (is_torrent_text or is_attachment):
+                continue
+            url = urljoin(page_url, href)
+            if url not in candidates:
+                candidates.append((is_torrent_text, url))
+        if not candidates:
+            raise SiteHttpError("详情页未找到种子附件链接")
+        for is_torrent_text, url in candidates:
+            if is_torrent_text:
+                return url
+        for _, url in candidates:
+            if "mod=attachment" in url.lower() or ".torrent" in url.lower():
+                return url
+        return candidates[0][1]
+
+    @staticmethod
+    def _http_discuz_name(site, title_text, **kwargs):
+        """BTHD/HDTV 原 Selenium 方法的命名规则。"""
+        year = kwargs.get("year")
+        resolution = kwargs.get("resolution")
+        season = kwargs.get("season")
+        episode_range = kwargs.get("episode_range")
+        title = kwargs.get("title")
+
+        # 手动模式：title 参数与 title_text 相同时只使用标题命名
+        if title and title == title_text:
+            return f"{title}.torrent"
+        if not resolution:
+            resolution = "未知分辨率"
+        if not year:
+            year = ""
+        if not title:
+            title = title_text
+        if site == "HDTV":
+            if not season:
+                season = ""
+            if not episode_range:
+                episode_range = "未知集数"
+            return f"{title} ({year})-S{season}-[{episode_range}]-{resolution}.torrent"
+        return f"{title} ({year})-{resolution}.torrent"
+
+    @staticmethod
+    def _http_btys_name(title_text, **kwargs):
+        """BTYS 原 Selenium 方法的命名规则。"""
+        title = kwargs.get("title")
+        if title and title == title_text:
+            return f"{title}.torrent"
+        resolution = kwargs.get("resolution") or "未知分辨率"
+        year = kwargs.get("year") or ""
+        title = title or title_text
+        season = kwargs.get("season")
+        episode_range = kwargs.get("episode_range")
+        if season and episode_range:
+            return f"{title} ({year})-S{season}-[{episode_range}]-{resolution}.torrent"
+        return f"{title} ({year})-{resolution}.torrent"
+
+    def _http_download_discuz(self, site, base_key, result, title_text, **kwargs):
+        """BTHD/HDTV：登录一次，GET 详情页，用同一 Session 下载附件种子。"""
+        base_url = (self.config.get(base_key) or "").strip().rstrip("/")
+        username = self.config.get("bt_login_username", "")
+        password = self.config.get("bt_login_password", "")
+        if not base_url:
+            raise SiteHttpError(f"{base_key} 未配置，无法使用 HTTP 下载")
+        if not username or not password:
+            raise SiteHttpError("bt_login_username/bt_login_password 未配置，无法使用 HTTP 下载")
+        detail_url = (result or {}).get("link") or ""
+        if not detail_url:
+            raise SiteHttpError("未提供详情页链接")
+
+        client = self._http_client(site)
+        discuz_login(client, base_url, username, password)
+        logging.info(f"{site} HTTP 会话登录成功")
+        page = client.get(detail_url)
+        attachment_url = self._http_find_discuz_attachment(page.text, detail_url)
+        logging.info(f"{site} HTTP 找到种子附件链接: {attachment_url}")
+        temp_path = self._http_download_to_temp(client, attachment_url, referer=detail_url)
+        rename_torrent_file(temp_path, self._http_discuz_name(site, title_text, **kwargs))
+        return True
+
+    def _http_btys_candidates(self, html, page_url, title_text):
+        """从 BTYS 详情页资源行中收集下载页链接（/tdown/{id}.html）。
+
+        详情页每个资源行由 ``.module-row-info`` 承载，行内 ``a.module-row-text``
+        链接指向该资源的下载页；行标题取 ``.module-row-title h4``。
+        """
+        soup = BeautifulSoup(html or "", "html.parser")
+        rows = []
+        for row in soup.select(".module-row-info"):
+            row_title = ""
+            title_node = row.select_one(".module-row-title h4") or row.select_one(".module-row-title")
+            if title_node is not None:
+                row_title = title_node.get_text(" ", strip=True)
+            anchor = row.select_one("a.module-row-text.copy") or row.select_one("a[href]")
+            if anchor is None:
+                continue
+            href = (anchor.get("href") or "").strip()
+            if not href or href.lower().startswith(("javascript:", "#", "mailto:")):
+                continue
+            url = urljoin(page_url, href)
+            if url not in [item[1] for item in rows]:
+                rows.append((row_title, url))
+
+        matched = [url for row_title, url in rows
+                   if row_title and self._http_title_matches(row_title, title_text)]
+        unique_matched = list(dict.fromkeys(matched))
+        if len(unique_matched) == 1:
+            return unique_matched[0]
+        unique_all = list(dict.fromkeys(url for _, url in rows))
+        if len(unique_all) == 1:
+            return unique_all[0]
+        raise SiteHttpError("BTYS 下载链接无法唯一确定，回退 Selenium")
+
+    def _http_resolve_btys_torrent_url(self, client, candidate_url, referer):
+        """打开 BTYS 下载页（/tdown/{id}.html），解析真实种子链接。
+
+        BTYS 的下载链路为 ``/tdown/{id}.html`` → ``a.btn-aux`` → ``/dlt/{token}``
+        → ``a#link`` → ``/file/{token}``（种子文件）。``/file/`` 路径带防刷
+        校验，纯 HTTP 请求常被 302 到 404；而 ``/tdown/`` 页面本身直接提供
+        磁力链接，因此优先使用 magnet，其次才尝试 ``/file/`` 直链。
+        """
+        parsed = urlparse(candidate_url)
+        if (parsed.path or "").lower().endswith(".torrent"):
+            return candidate_url
+
+        def _pick(soup, selector, text_hint=None):
+            found = []
+            for anchor in soup.select(selector):
+                href = (anchor.get("href") or "").strip()
+                if not href or href.lower().startswith(("javascript:", "#", "mailto:")):
+                    continue
+                if text_hint and text_hint not in anchor.get_text(" ", strip=True):
+                    continue
+                url = urljoin(candidate_url, href)
+                if url not in found:
+                    found.append(url)
+            return found
+
+        response = client.get(candidate_url, headers={"Referer": referer})
+        soup = BeautifulSoup(response.text, "html.parser")
+
+        # 优先使用 /tdown 页面上的磁力链接（最稳定）
+        magnets = [url for url in _pick(soup, "a[href^='magnet:']")
+                   if url.lower().startswith("magnet:")]
+        if len(magnets) == 1:
+            return magnets[0]
+
+        # /tdown 页面上的“下载 种子文件”按钮
+        staged = _pick(soup, "a.btn-aux")
+        if not staged:
+            staged = [u for u in _pick(soup, "a[href]")
+                      if ("种子" in u or "/dlt/" in u or u.lower().endswith(".torrent"))]
+        if not staged:
+            raise SiteHttpError("BTYS 下载页未找到种子下载入口")
+        if len(staged) > 1:
+            raise SiteHttpError("BTYS 下载页存在多个种子入口，无法唯一确定")
+        next_url = staged[0]
+
+        # /dlt 页面上的 #link“点击下载”按钮
+        if "/dlt/" in (urlparse(next_url).path or "").lower():
+            response = client.get(next_url, headers={"Referer": candidate_url})
+            soup = BeautifulSoup(response.text, "html.parser")
+            final = _pick(soup, "a#link") or _pick(soup, "a[href]")
+            final = [u for u in final
+                     if "/file/" in u or u.lower().endswith(".torrent")
+                     or u.lower().startswith("magnet:")]
+            if not final:
+                raise SiteHttpError("BTYS 下载中间页未找到最终种子链接")
+            if len(final) > 1:
+                magnets = [u for u in final if u.lower().startswith("magnet:")]
+                if len(magnets) == 1:
+                    return magnets[0]
+                raise SiteHttpError("BTYS 下载中间页存在多个种子链接，无法唯一确定")
+            next_url = final[0]
+
+        return next_url
+
+    def _http_download_btys(self, result, title_text, **kwargs):
+        """BTYS：解析下载页并取回种子文件，无法稳定解析时抛错回退。
+
+        索引条目的 link 通常直接是下载页 ``/tdown/{id}.html``；若给的是
+        影片详情页，则先从资源行中定位下载页。
+        """
+        base_url = (self.config.get("btys_base_url") or "").strip().rstrip("/")
+        if not base_url:
+            raise SiteHttpError("btys_base_url 未配置，无法使用 HTTP 下载")
+        detail_url = (result or {}).get("link") or ""
+        if not detail_url:
+            raise SiteHttpError("未提供详情页链接")
+
+        client = self._http_client("BTYS")
+        path = (urlparse(detail_url).path or "").lower()
+        if "/tdown/" in path:
+            candidate_url = detail_url
+        else:
+            page = client.get(detail_url, headers={"Referer": base_url})
+            candidate_url = self._http_btys_candidates(page.text, detail_url, title_text)
+        logging.info(f"BTYS HTTP 找到下载页链接: {candidate_url}")
+        torrent_url = self._http_resolve_btys_torrent_url(client, candidate_url, detail_url)
+        if torrent_url.lower().startswith("magnet:"):
+            if not self.add_magnet_task(torrent_url, title_text):
+                raise SiteHttpError("BTYS 磁力任务添加失败")
+            logging.info(f"BTYS HTTP 已添加磁力任务: {title_text}")
+            return True
+        temp_path = self._http_download_to_temp(client, torrent_url, referer=candidate_url)
+        rename_torrent_file(temp_path, self._http_btys_name(title_text, **kwargs))
+        return True
+
+    def _http_download_gy(self, result, title_text, **kwargs):
+        """GY：登录后通过 gy_resources 匹配资源，直接取种子直链或磁力链接。
+
+        GY 详情页是前端渲染的 SPA 外壳，种子链接由 ``/res/downurl`` 接口的
+        ``downlist.list`` 组装：``m`` 为 info-hash、``u`` 为资源 id，配合
+        ``downlist.hex`` 可拼出 ``/dbt/{u}/{hex}`` 种子直链。
+        """
+        base_url = (self.config.get("gy_base_url") or "").strip().rstrip("/")
+        username = self.config.get("gy_login_username", "")
+        password = self.config.get("gy_login_password", "")
+        if not base_url or not username or not password:
+            raise SiteHttpError("GY 配置不完整，无法使用 HTTP 下载")
+        detail_url = (result or {}).get("link") or ""
+        parts = [unquote(part) for part in urlparse(detail_url).path.split("/") if part]
+        if len(parts) < 2:
+            raise SiteHttpError(f"GY 链接缺少目录/资源标识: {detail_url}")
+        directory, identifier = parts[-2], parts[-1]
+
+        client = self._http_client("GY")
+        gy_prepare(client, base_url, username, password)
+        logging.info("GY HTTP 会话准备完成")
+        rows = gy_resources(client, base_url, directory, identifier)
+        if not rows:
+            raise SiteHttpError("GY 资源接口未返回任何资源")
+        # 索引条目里的 title 是站点资源标题（如 Dust.Be.My.Destiny.1939...），
+        # 而 title_text 是影片显示名；优先按资源标题匹配。
+        target_title = (result or {}).get("title") or title_text
+        matches = [row for row in rows
+                   if self._http_title_matches(row.get("title"), target_title)]
+        if not matches:
+            exact = [row for row in rows
+                     if str(row.get("title") or "").strip() == str(target_title).strip()]
+            matches = exact
+        if not matches and len(rows) == 1:
+            matches = rows
+        if not matches:
+            raise SiteHttpError(f"GY 资源接口未找到匹配资源: {target_title}")
+        if len({str(row.get("title") or "") for row in matches}) > 1:
+            raise SiteHttpError("GY 匹配到多个不同资源，无法唯一确定")
+        row = matches[0]
+        resource_title = row.get("title") or target_title
+
+        torrent_url = row.get("torrent_url") or ""
+        magnet_link = row.get("magnet") or ""
+        if torrent_url:
+            logging.info(f"GY HTTP 找到种子直链: {torrent_url}")
+            temp_path = self._http_download_to_temp(client, torrent_url, referer=detail_url)
+            rename_torrent_file(temp_path, f"{title_text}.torrent")
+            return True
+        if magnet_link:
+            if not self.add_magnet_task(magnet_link, title_text):
+                raise SiteHttpError("GY 磁力任务添加失败")
+            logging.info(f"GY HTTP 已添加磁力任务: {title_text} ({resource_title})")
+            return True
+        raise SiteHttpError("GY 资源接口未返回种子直链或磁力链接")
+
+    def http_download_torrent(self, site_upper, result, title_text, **kwargs):
+        """HTTP 下载统一入口；成功返回 True，失败抛 SiteHttpError 由调用方回退。"""
+        site = str(site_upper or "").strip().upper()
+        if not http_site_supported(site):
+            raise SiteHttpError(f"站点 {site} 不支持 HTTP 下载快速路径")
+        if site in ("BTHD", "HDTV"):
+            base_key = "bt_movie_base_url" if site == "BTHD" else "bt_tv_base_url"
+            return self._http_download_discuz(site, base_key, result, title_text, **kwargs)
+        if site == "BTYS":
+            return self._http_download_btys(result, title_text, **kwargs)
+        if site == "GY":
+            return self._http_download_gy(result, title_text, **kwargs)
+        raise SiteHttpError(f"站点 {site} 的 HTTP 下载快速路径未实现")
+
+    def _try_http_download(self, site_upper, result, title_text, **kwargs):
+        """自动调度用：HTTP 快速路径成功返回 True；失败记 warning 后返回 False。"""
+        if not http_site_supported(site_upper):
+            return False
+        try:
+            if self.http_download_torrent(site_upper, result, title_text, **kwargs):
+                logging.info(f"{site_upper} HTTP 快速路径下载完成: {title_text}")
+                return True
+            logging.warning(f"{site_upper} HTTP 快速路径未完成: {title_text}")
+        except Exception as e:
+            logging.warning(f"{site_upper} HTTP 快速路径下载失败，回退 Selenium: {e}")
+        return False
+
     def bthd_download_torrent(self, result, title_text, year=None, resolution=None, title=None):
         """高清影视之家解析并下载种子文件"""
         try:
@@ -1912,13 +2320,16 @@ class MediaDownloader:
                     logging.info(f"开始下载: {download_title} ({resolution}) 来源: {source}")
                     try:
                         if source == "BTHD":
-                            self.bthd_download_torrent(selected_result, download_title, year=year, resolution=resolution, title=title)
+                            if not self._try_http_download(source, selected_result, download_title, year=year, resolution=resolution, title=title):
+                                self.bthd_download_torrent(selected_result, download_title, year=year, resolution=resolution, title=title)
                         elif source == "BTYS":
-                            self.btys_download_torrent(selected_result, download_title, year=year, resolution=resolution, title=title)
+                            if not self._try_http_download(source, selected_result, download_title, year=year, resolution=resolution, title=title):
+                                self.btys_download_torrent(selected_result, download_title, year=year, resolution=resolution, title=title)
                         elif source == "BT0":
                             self.bt0_download_torrent(selected_result, download_title, year=year, resolution=resolution, title=title)
                         elif source == "GY":
-                            self.gy_download_torrent(selected_result, download_title, year=year, resolution=resolution, title=title)
+                            if not self._try_http_download(source, selected_result, download_title, year=year, resolution=resolution, title=title):
+                                self.gy_download_torrent(selected_result, download_title, year=year, resolution=resolution, title=title)
                         elif source == "SEEDHUB":
                             self.seedhub_download_torrent(selected_result, download_title, year=year, resolution=resolution, title=title)
                         elif source == "JACKETT":
@@ -2139,13 +2550,16 @@ class MediaDownloader:
                         # 尝试下载
                         try:
                             if source == "HDTV":
-                                self.hdtv_download_torrent(selected_result, selected_result["title"], year=year, season=season, episode_range=episode_range, resolution=resolution, title=title)
+                                if not self._try_http_download(source, selected_result, selected_result["title"], year=year, season=season, episode_range=episode_range, resolution=resolution, title=title):
+                                    self.hdtv_download_torrent(selected_result, selected_result["title"], year=year, season=season, episode_range=episode_range, resolution=resolution, title=title)
                             elif source == "BTYS":
-                                self.btys_download_torrent(selected_result, selected_result["title"], year=year, season=season, episode_range=episode_range, resolution=resolution, title=title)
+                                if not self._try_http_download(source, selected_result, selected_result["title"], year=year, season=season, episode_range=episode_range, resolution=resolution, title=title):
+                                    self.btys_download_torrent(selected_result, selected_result["title"], year=year, season=season, episode_range=episode_range, resolution=resolution, title=title)
                             elif source == "BT0":
                                 self.bt0_download_torrent(selected_result, selected_result["title"], year=year, season=season, episode_range=episode_range, resolution=resolution, title=title)
                             elif source == "GY":
-                                self.gy_download_torrent(selected_result, selected_result["title"], year=year, season=season, episode_range=episode_range, resolution=resolution, title=title)
+                                if not self._try_http_download(source, selected_result, selected_result["title"], year=year, season=season, episode_range=episode_range, resolution=resolution, title=title):
+                                    self.gy_download_torrent(selected_result, selected_result["title"], year=year, season=season, episode_range=episode_range, resolution=resolution, title=title)
                             elif source == "SEEDHUB":
                                 self.seedhub_download_torrent(selected_result, selected_result["title"], year=year, season=season, episode_range=episode_range, resolution=resolution, title=title)
                             elif source == "JACKETT":
@@ -2302,42 +2716,66 @@ if __name__ == "__main__":
             downloader.load_config()
             site_upper = args.site.upper()
             selenium_sites = {"BTHD", "BTYS", "BT0", "GY", "HDTV", "SEEDHUB"}
-            if site_upper in selenium_sites:
-                if site_upper == "SEEDHUB":
-                    seedhub_headful = (os.environ.get("SEEDHUB_HEADFUL") or "").strip().lower() in {"1", "true", "yes", "on"}
-                    downloader.setup_webdriver(headless=not seedhub_headful)
-                else:
-                    downloader.setup_webdriver()
 
-            # 初始化相关 URL 属性
-                bt_movie_base_url = downloader.config.get("bt_movie_base_url", "")
-                downloader.movie_login_url = f"{bt_movie_base_url}/member.php?mod=logging&action=login"
-                bt_tv_base_url = downloader.config.get("bt_tv_base_url", "")
-                downloader.tv_login_url = f"{bt_tv_base_url}/member.php?mod=logging&action=login"
-                gy_base_url = downloader.config.get("gy_base_url", "")
-                downloader.gy_login_url = f"{gy_base_url}/user/login"
-                downloader.gy_user_info_url = f"{gy_base_url}/user/account"
+            # 初始化相关 URL 属性（HTTP 与 Selenium 路径共用）
+            bt_movie_base_url = downloader.config.get("bt_movie_base_url", "")
+            downloader.movie_login_url = f"{bt_movie_base_url}/member.php?mod=logging&action=login"
+            bt_tv_base_url = downloader.config.get("bt_tv_base_url", "")
+            downloader.tv_login_url = f"{bt_tv_base_url}/member.php?mod=logging&action=login"
+            gy_base_url = downloader.config.get("gy_base_url", "")
+            downloader.gy_login_url = f"{gy_base_url}/user/login"
+            downloader.gy_user_info_url = f"{gy_base_url}/user/account"
+
+            def run_manual_download(site, result, title_text, selenium_callable, **kwargs):
+                """支持 HTTP 的站点先走快速路径，失败再按需初始化 WebDriver 回退。"""
+                if http_site_supported(site):
+                    try:
+                        if downloader.http_download_torrent(site, result, title_text, **kwargs):
+                            return
+                        logging.warning(f"{site} HTTP 快速路径未完成，回退 Selenium: {title_text}")
+                    except Exception as e:
+                        logging.warning(f"{site} HTTP 快速路径下载失败，回退 Selenium: {e}")
+                if site in selenium_sites:
+                    if site == "SEEDHUB":
+                        seedhub_headful = (os.environ.get("SEEDHUB_HEADFUL") or "").strip().lower() in {"1", "true", "yes", "on"}
+                        downloader.setup_webdriver(headless=not seedhub_headful)
+                    else:
+                        downloader.setup_webdriver()
+                selenium_callable()
 
             logging.info(f"手动运行下载功能，站点: {args.site}, 标题: {args.title}, 链接: {args.link}")
             # 修改各下载函数调用，添加is_manual参数
             if site_upper == "BTHD":
-                downloader.bthd_download_torrent({"link": args.link}, args.title, title=args.title)
+                run_manual_download("BTHD", {"link": args.link}, args.title,
+                                    lambda: downloader.bthd_download_torrent({"link": args.link}, args.title, title=args.title),
+                                    title=args.title)
             elif site_upper == "BTYS":
-                downloader.btys_download_torrent({"link": args.link}, args.title, title=args.title)
+                run_manual_download("BTYS", {"link": args.link}, args.title,
+                                    lambda: downloader.btys_download_torrent({"link": args.link}, args.title, title=args.title),
+                                    title=args.title)
             elif site_upper == "BT0":
-                downloader.bt0_download_torrent({"link": args.link}, args.title, title=args.title)
+                run_manual_download("BT0", {"link": args.link}, args.title,
+                                    lambda: downloader.bt0_download_torrent({"link": args.link}, args.title, title=args.title))
             elif site_upper == "GY":
-                downloader.gy_download_torrent({"link": args.link}, args.title, title=args.title)
+                run_manual_download("GY", {"link": args.link}, args.title,
+                                    lambda: downloader.gy_download_torrent({"link": args.link}, args.title, title=args.title),
+                                    title=args.title)
             elif site_upper == "HDTV":
-                downloader.hdtv_download_torrent({"link": args.link}, args.title, title=args.title)
+                run_manual_download("HDTV", {"link": args.link}, args.title,
+                                    lambda: downloader.hdtv_download_torrent({"link": args.link}, args.title, title=args.title),
+                                    title=args.title)
             elif site_upper == "BTSJ6":
-                downloader.btsj6_download_torrent({"link": args.link, "referer": args.referer}, args.title, title=args.title, referer=args.referer)
+                run_manual_download("BTSJ6", {"link": args.link, "referer": args.referer}, args.title,
+                                    lambda: downloader.btsj6_download_torrent({"link": args.link, "referer": args.referer}, args.title, title=args.title, referer=args.referer))
             elif site_upper == "1LOU":
-                downloader.onelou_download_torrent({"link": args.link, "referer": args.referer}, args.title, title=args.title, referer=args.referer)
+                run_manual_download("1LOU", {"link": args.link, "referer": args.referer}, args.title,
+                                    lambda: downloader.onelou_download_torrent({"link": args.link, "referer": args.referer}, args.title, title=args.title, referer=args.referer))
             elif site_upper == "SEEDHUB":
-                downloader.seedhub_download_torrent({"link": args.link, "referer": args.referer}, args.title, title=args.title, referer=args.referer)
+                run_manual_download("SEEDHUB", {"link": args.link, "referer": args.referer}, args.title,
+                                    lambda: downloader.seedhub_download_torrent({"link": args.link, "referer": args.referer}, args.title, title=args.title, referer=args.referer))
             elif site_upper == "JACKETT":
-                downloader.jackett_download_torrent({"link": args.link, "referer": args.referer}, args.title, referer=args.referer, title=args.title)
+                run_manual_download("JACKETT", {"link": args.link, "referer": args.referer}, args.title,
+                                    lambda: downloader.jackett_download_torrent({"link": args.link, "referer": args.referer}, args.title, referer=args.referer, title=args.title))
             else:
                 logging.error(f"未知的站点名称: {args.site}")
         except Exception as e:

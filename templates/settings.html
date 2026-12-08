@@ -816,6 +816,142 @@
                     </div>
                     {% endif %}
 
+                    {% if config.get('音乐下载设置') %}
+                    <div class="col-12">
+                        <h5 class="section-title">音乐下载</h5>
+                    </div>
+                    <div class="col-12">
+                        <div class="card h-100 shadow-sm">
+                            <div class="card-header text-white d-flex align-items-center">
+                                <i class="bi bi-music-note-beamed me-2"></i>音乐下载设置
+                            </div>
+                            <div class="card-body">
+                                <div class="row g-3">
+                                    <div class="col-12">
+                                        {% set music_cfg = config.get('音乐下载设置', {}) %}
+                                        {% if music_cfg %}
+                                        <!-- 洛雪音源脚本地址（在上） -->
+                                        {% set url_field = music_cfg.get('music_lx_source_url') %}
+                                        {% if url_field %}
+                                        <div class="mb-3 setting-item" id="form-group-music_lx_source_url">
+                                            <label for="music_lx_source_url" class="form-label fw-medium">{{ url_field.label }}</label>
+                                            <input type="hidden" name="music_lx_source_url_id" value="{{ url_field.id }}">
+                                            <div class="input-group">
+                                                <input type="text" class="form-control" name="music_lx_source_url" id="music_lx_source_url" value="{{ url_field.value }}">
+                                            </div>
+                                            <div class="form-text"><i class="bi bi-info-circle me-1"></i>填写洛雪音源脚本的 http/https 地址。</div>
+                                        </div>
+                                        {% endif %}
+
+                                        <!-- 洛雪音源脚本文件（在下） -->
+                                        {% set file_field = music_cfg.get('music_lx_source_file') %}
+                                        {% if file_field %}
+                                        <div class="mb-3 setting-item" id="form-group-music_lx_source_file">
+                                            <label for="music_lx_source_file_upload" class="form-label fw-medium">洛雪音源脚本文件</label>
+                                            <input type="hidden" name="music_lx_source_file_id" value="{{ file_field.id }}">
+                                            <input class="form-control" type="file" id="music_lx_source_file_upload" accept=".js,text/javascript,application/javascript">
+                                            <div class="form-text"><i class="bi bi-info-circle me-1"></i>选择本地 .js 脚本上传；与上方脚本地址二选一。</div>
+                                        </div>
+                                        {% endif %}
+
+                                        {% for key, field in music_cfg.items() %}
+                                        {% if key in ['music_download_dir', 'music_naming_format', 'music_qs_cookie'] %}
+                                        <div class="mb-3 setting-item" id="form-group-{{ key }}">
+                                            <label for="{{ key }}" class="form-label fw-medium">{{ field.label }}</label>
+                                            <input type="hidden" name="{{ key }}_id" value="{{ field.id }}">
+                                            <div class="input-group">
+                                                <input type="text" class="form-control" name="{{ key }}" id="{{ key }}" value="{{ field.value }}">
+                                                {% if key == 'music_download_dir' %}
+                                                <button class="btn btn-outline-secondary directory-selector-btn" type="button"
+                                                        data-target="music_download_dir" title="选择音乐保存目录">
+                                                    <i class="bi bi-folder2-open"></i>
+                                                </button>
+                                                {% endif %}
+                                            </div>
+                                            {% if key == 'music_naming_format' %}
+                                            <div class="form-text">
+                                                <i class="bi bi-info-circle me-1"></i>支持花括号变量与 MusicTag @N 组合（如 @4@5. @2 - @1）。
+                                            </div>
+                                            <details class="mt-2">
+                                                <summary class="small text-primary">查看全部命名变量</summary>
+                                                <div class="table-responsive mt-2">
+                                                    <table class="table table-sm small mb-0">
+                                                        <thead><tr><th>变量</th><th>说明</th></tr></thead>
+                                                        <tbody>
+                                                            <tr><td><code>{title}</code></td><td>曲名</td></tr>
+                                                            <tr><td><code>{artist}</code></td><td>歌手</td></tr>
+                                                            <tr><td><code>{album}</code></td><td>专辑</td></tr>
+                                                            <tr><td><code>{albumartist}</code></td><td>专辑歌手</td></tr>
+                                                            <tr><td><code>{composer}</code></td><td>作曲</td></tr>
+                                                            <tr><td><code>{lyricist}</code></td><td>作词</td></tr>
+                                                            <tr><td><code>{genre}</code></td><td>流派</td></tr>
+                                                            <tr><td><code>{disc}</code></td><td>碟号</td></tr>
+                                                            <tr><td><code>{track}</code></td><td>音轨号</td></tr>
+                                                            <tr><td><code>{year}</code></td><td>年份</td></tr>
+                                                            <tr><td><code>{comment}</code></td><td>备注</td></tr>
+                                                            <tr><td><code>{quality}</code></td><td>本次下载的音质</td></tr>
+                                                            <tr><td><code>{source}</code></td><td>来源平台</td></tr>
+                                                            <tr><td><code>{ext}</code></td><td>文件扩展名</td></tr>
+                                                            <tr><td><code>{duration}</code></td><td>时长</td></tr>
+                                                            <tr><td><code>{codec}</code></td><td>编码</td></tr>
+                                                            <tr><td><code>{bitrate}</code></td><td>码率</td></tr>
+                                                            <tr><td><code>{original_filename}</code></td><td>下载前的原始文件名</td></tr>
+                                                            <tr><td><code>@1</code>–<code>@8</code></td><td>MusicTag：@1 标题、@2 歌手、@3 专辑、@4 碟号、@5 音轨、@6 年份、@7 备注、@8 专辑歌手</td></tr>
+                                                            <tr><td><code>{track:02d}</code></td><td>音轨号补零到两位，如 03</td></tr>
+                                                            <tr><td><code>{year?({year})}</code></td><td>年份为空时移除整段，避免空括号</td></tr>
+                                                        </tbody>
+                                                    </table>
+                                                </div>
+                                            </details>
+                                            {% endif %}
+                                        </div>
+                                        {% endif %}
+                                        {% endfor %}
+                                        {% endif %}
+                                    </div>
+                                    <div class="col-12">
+                                        {% for key, field in config.get('音乐下载设置', {}).items() %}
+                                        {% if key in ['music_download_lyric', 'music_file_overwrite_option'] %}
+                                        <div class="mb-3 setting-item" id="form-group-{{ key }}">
+                                            {% if field.type == 'switch' %}
+                                            <div class="switch-container">
+                                                <label for="{{ key }}" class="form-label fw-medium">{{ field.label }}</label>
+                                                <input type="hidden" name="{{ key }}_id" value="{{ field.id }}">
+                                                <label class="switch">
+                                                    <input type="checkbox" name="{{ key }}" id="{{ key }}" {% if field.value == 'True' %}checked{% endif %}>
+                                                    <span class="slider"></span>
+                                                </label>
+                                            </div>
+                                            {% else %}
+                                            <label for="{{ key }}" class="form-label fw-medium">{{ field.label }}</label>
+                                            <input type="hidden" name="{{ key }}_id" value="{{ field.id }}">
+                                            <select class="form-select" name="{{ key }}" id="{{ key }}">
+                                                {% for opt_value, opt_label in field.options.items() %}
+                                                <option value="{{ opt_value }}" {% if field.value == opt_value %}selected{% endif %}>{{ opt_label }}</option>
+                                                {% endfor %}
+                                            </select>
+                                            {% endif %}
+                                        </div>
+                                        {% endif %}
+                                        {% endfor %}
+
+                                        <div class="form-text">
+                                            <i class="bi bi-info-circle me-1"></i>脚本 URL 与文件上传二选一；上传的脚本会保存到配置目录并在容器中加载。
+                                            汽水音乐搜索/下载需先填写 Cookie，也可在音乐页面扫码登录。
+                                        </div>
+                                        <div class="mt-3">
+                                            <button type="button" id="testMusicSourceBtn" class="btn btn-sm btn-outline-primary">
+                                                <i class="bi bi-cloud-download"></i> 导入并测试音源
+                                            </button>
+                                            <span id="musicSourceTestResult" class="ms-2"></span>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    {% endif %}
+
                 </div>
             </form>
         </div>
@@ -1177,6 +1313,55 @@
             });
         });
 
+        // 导入并测试洛雪音源
+        $('#testMusicSourceBtn').on('click', function() {
+            var sourceUrl = $.trim($('#music_lx_source_url').val());
+            var fileInput = $('#music_lx_source_file_upload')[0];
+            var hasFile = fileInput && fileInput.files && fileInput.files.length > 0;
+            if (!sourceUrl && !hasFile) {
+                $('#musicSourceTestResult').html('<span class="text-danger"><i class="bi bi-exclamation-circle"></i> 请先填写脚本 URL 或选择脚本文件</span>');
+                return;
+            }
+
+            var $btn = $(this);
+            $btn.prop('disabled', true);
+            $('#musicSourceTestResult').html('<span class="text-info"><i class="bi bi-arrow-repeat"></i> 正在加载...</span>');
+
+            var formData = new FormData();
+            formData.append('music_lx_source_url', sourceUrl);
+            if (hasFile) formData.append('file', fileInput.files[0]);
+
+            $.ajax({
+                url: '/api/music/source/test',
+                method: 'POST',
+                data: formData,
+                processData: false,
+                contentType: false,
+                success: function(response) {
+                    if (response && response.success) {
+                        var platforms = (response.sources || []).join('、');
+                        $('#musicSourceTestResult').html(
+                            '<span class="text-success"><i class="bi bi-check-circle"></i> 已加载：' + platforms + '</span>'
+                        );
+                    } else {
+                        $('#musicSourceTestResult').html(
+                            '<span class="text-danger"><i class="bi bi-x-circle"></i> ' + ((response && response.message) || '加载失败') + '</span>'
+                        );
+                    }
+                },
+                error: function(xhr) {
+                    var msg = '测试请求失败';
+                    if (xhr && xhr.responseJSON && xhr.responseJSON.message) {
+                        msg = xhr.responseJSON.message;
+                    }
+                    $('#musicSourceTestResult').html('<span class="text-danger"><i class="bi bi-x-circle"></i> ' + msg + '</span>');
+                },
+                complete: function() {
+                    $btn.prop('disabled', false);
+                }
+            });
+        });
+
         // 测试下载器连接功能
         $('#testDownloaderBtn').on('click', function() {
             var downloader = $('#download_type').val();
@@ -1340,8 +1525,8 @@
     }
     
     // 目录选择相关变量
-    let currentSelectedPath = '';
-    let targetInputId = '';
+    var currentSelectedPath = '';
+    var targetInputId = '';
     
     // 打开目录选择器
     function openDirectorySelector(inputId) {
@@ -1502,7 +1687,7 @@
     });
 
     // 添加path工具函数
-    const path = {
+    var path = {
         basename: function(path) {
             return path.split('/').pop();
         },

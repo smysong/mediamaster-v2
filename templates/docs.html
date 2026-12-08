@@ -10,6 +10,7 @@
     <link rel="stylesheet" href="/static/css/style.css">
     <link rel="stylesheet" href="/static/css/page-styles.css">
     <link rel="stylesheet" href="/static/css/ui-components.css">
+    <link rel="stylesheet" href="/static/css/music-player.css">
     <script>
     (function() {
         var theme = localStorage.getItem('mediamaster-theme');
@@ -271,7 +272,10 @@
     </div>
 </div>
 
+<script src="/static/js/popper.min.js"></script>
+<script src="/static/js/bootstrap.bundle.js"></script>
 <script src="/static/js/marked.min.js"></script>
+<script src="/static/js/music-player.js"></script>
 <script>
 (function() {
     var treePanel = document.getElementById('docsTreePanel');
@@ -455,6 +459,90 @@
     loadTree();
 })();
 </script>
+
+<!-- Toast 消息通知 -->
+<div class="toast" id="toast" role="alert" aria-live="assertive" aria-atomic="true" style="position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 1200;">
+    <div class="toast-header">
+        <strong class="me-auto">系统提示</strong>
+        <small>现在</small>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+    </div>
+    <div class="toast-body" id="toastMessage" style="text-align: center;">
+        默认消息
+    </div>
+</div>
+
+<script>
+    // 显示Toast消息的函数（供全局播放器调用）
+    window.showToast = function (message, type = 'info') {
+        const toast = document.getElementById('toast');
+        const toastMessage = document.getElementById('toastMessage');
+        if (!toast || !toastMessage) { return; }
+        toastMessage.textContent = message;
+        const toastHeader = toast.querySelector('.toast-header');
+        switch (type) {
+            case 'success': toastMessage.style.color = '#006400'; break;
+            case 'error': toastMessage.style.color = '#DC143C'; break;
+            case 'warning': toastMessage.style.color = '#FF8C00'; break;
+            default: toastMessage.style.color = '#000000';
+        }
+        const bsToast = new bootstrap.Toast(toast, { delay: 3000 });
+        bsToast.show();
+    };
+</script>
+
+<!-- 全局悬浮播放器（所有页面可用） -->
+<div class="music-player" id="music-player-root">
+    <div class="music-player-handle" id="music-player-handle" title="点击展开/收起播放器">
+        <i class="bi bi-music-note-beamed"></i><span>播放器</span>
+    </div>
+    <div class="music-player-body">
+        <div class="music-player-top">
+            <img id="music-player-cover" class="music-player-cover" alt="">
+            <div class="music-player-meta">
+                <div id="music-player-title" class="music-player-title">未播放</div>
+                <div id="music-player-artist" class="music-player-artist">—</div>
+            </div>
+            <button type="button" class="btn-close" id="music-player-close" title="关闭播放器"></button>
+        </div>
+
+        <div class="music-player-progress" id="music-player-progress" title="点击/拖动调整进度">
+            <div class="music-player-progress-track">
+                <div class="music-player-progress-bar" id="music-player-progress-bar"></div>
+                <div class="music-player-progress-dot" id="music-player-progress-dot"></div>
+            </div>
+        </div>
+        <div class="music-player-time">
+            <span id="music-player-current">00:00</span>
+            <span id="music-player-total">00:00</span>
+        </div>
+
+        <div class="music-player-controls">
+            <button type="button" class="music-player-btn" id="music-player-list-btn" title="播放列表">
+                <i class="bi bi-music-note-list"></i>
+            </button>
+            <button type="button" class="music-player-btn" id="music-player-prev" title="上一曲">
+                <i class="bi bi-skip-start-fill"></i>
+            </button>
+            <button type="button" class="music-player-btn main" id="music-player-play" title="播放">
+                <i class="bi bi-play-fill"></i>
+            </button>
+            <button type="button" class="music-player-btn" id="music-player-next" title="下一曲">
+                <i class="bi bi-skip-end-fill"></i>
+            </button>
+        </div>
+
+        <div class="music-player-volume">
+            <i class="bi bi-volume-down"></i>
+            <input type="range" id="music-player-volume" class="form-range" min="0" max="1" step="0.05" value="0.9">
+            <i class="bi bi-volume-up"></i>
+        </div>
+
+        <div class="music-player-lyrics" id="music-player-lyrics">暂无歌词</div>
+        <div class="music-player-playlist" id="music-player-playlist" style="display: none;"></div>
+    </div>
+    <audio id="music-audio" preload="none"></audio>
+</div>
 
 </body>
 </html>

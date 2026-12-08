@@ -1,0 +1,391 @@
+/* 全局悬浮播放器样式（音乐页 / 其它页面通用） */
+
+.music-player {
+    position: fixed;
+    right: 24px;
+    bottom: 24px;
+    width: 360px;
+    max-width: calc(100vw - 32px);
+    z-index: 1080;
+    display: none;
+    background: var(--card-bg, #fff);
+    border: 1px solid var(--border-color, #e9ecef);
+    border-radius: 18px;
+    box-shadow: 0 18px 48px rgba(15, 35, 52, .22), 0 2px 8px rgba(15, 35, 52, .08);
+    overflow: visible;
+    font-size: .875rem;
+    color: var(--text-primary, #212529);
+    transform: translateX(0);
+    transition: box-shadow .25s ease, transform .35s cubic-bezier(.22, .61, .36, 1);
+}
+
+/* 自动贴边隐藏：整体移出视口，只露出左侧把手 */
+.music-player.docked {
+    transform: translateX(calc(100% + 24px));
+    box-shadow: -6px 8px 28px rgba(15, 35, 52, .18);
+}
+
+/* 贴边后仍露出的把手 */
+.music-player-dock-tab {
+    position: absolute;
+    left: -38px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 38px;
+    height: 64px;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    border-radius: 12px 0 0 12px;
+    background: var(--btn-gradient, linear-gradient(135deg, #3db8b0, #3498db));
+    color: #fff;
+    font-size: 1rem;
+    box-shadow: -4px 6px 16px rgba(15, 35, 52, .18);
+    cursor: pointer;
+}
+
+.music-player.docked .music-player-dock-tab {
+    display: flex;
+}
+
+.music-player-body {
+    padding: 16px 18px 18px;
+}
+
+.music-player-top {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+
+.music-player-cover {
+    width: 56px;
+    height: 56px;
+    flex: 0 0 56px;
+    object-fit: cover;
+    border-radius: 14px;
+    background: var(--table-header-bg, #f1f3f5);
+    box-shadow: 0 8px 18px rgba(52, 152, 219, .22);
+}
+
+.music-player-meta {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.music-player-title {
+    font-weight: 600;
+    font-size: .95rem;
+    line-height: 1.35;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.music-player-artist {
+    margin-top: 2px;
+    font-size: .78rem;
+    color: var(--text-muted, #6c757d);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.music-player-actions {
+    display: flex;
+    align-items: flex-start;
+    gap: 2px;
+    margin-left: auto;
+}
+
+.music-player-icon-btn {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-muted, #6c757d);
+    font-size: .85rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background .15s ease, color .15s ease;
+}
+
+.music-player-icon-btn:hover {
+    background: var(--primary-light, rgba(52, 152, 219, .1));
+    color: var(--primary, #3498db);
+}
+
+#music-player-handle i {
+    transition: transform .25s ease;
+}
+
+.music-player.expanded #music-player-handle i {
+    transform: rotate(180deg);
+}
+
+/* 自定义进度条 */
+.music-player-progress {
+    position: relative;
+    height: 16px;
+    margin: 12px 0 2px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+}
+
+.music-player-progress-track {
+    position: relative;
+    width: 100%;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--border-color, #e9ecef);
+    overflow: visible;
+}
+
+.music-player-progress-bar {
+    position: absolute;
+    left: 0;
+    top: 0;
+    height: 100%;
+    width: 0;
+    border-radius: 999px;
+    background: var(--btn-gradient, linear-gradient(135deg, #3db8b0, #3498db));
+    transition: width .15s linear;
+}
+
+.music-player-progress-dot {
+    position: absolute;
+    top: 50%;
+    left: 0;
+    width: 12px;
+    height: 12px;
+    margin-left: -6px;
+    border-radius: 50%;
+    background: #fff;
+    border: 2px solid var(--primary, #3498db);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, .2);
+    transform: translateY(-50%);
+    opacity: 0;
+    transition: opacity .15s ease;
+}
+
+.music-player-progress:hover .music-player-progress-dot {
+    opacity: 1;
+}
+
+.music-player-time {
+    display: flex;
+    justify-content: space-between;
+    font-size: .7rem;
+    color: var(--text-muted, #6c757d);
+    font-variant-numeric: tabular-nums;
+}
+
+/* 控制按钮区 */
+.music-player-controls {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    margin-top: 12px;
+}
+
+.music-player-btn {
+    width: 36px;
+    height: 36px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--text-primary, #212529);
+    font-size: 1.05rem;
+    transition: background .15s ease, color .15s ease, transform .15s ease;
+}
+
+.music-player-btn:hover {
+    background: var(--primary-light, rgba(52, 152, 219, .1));
+    color: var(--primary, #3498db);
+}
+
+.music-player-btn:disabled {
+    opacity: .35;
+    cursor: not-allowed;
+}
+
+.music-player-btn.active {
+    background: var(--primary-light, rgba(52, 152, 219, .1));
+    color: var(--primary, #3498db);
+}
+
+.music-player-btn.main {
+    width: 48px;
+    height: 48px;
+    font-size: 1.4rem;
+    background: var(--btn-gradient, linear-gradient(135deg, #3db8b0, #3498db));
+    color: #fff;
+    box-shadow: 0 8px 20px rgba(52, 152, 219, .35);
+}
+
+.music-player-btn.main:hover {
+    background: var(--btn-gradient-hover, linear-gradient(135deg, #35a69e, #2980b9));
+    color: #fff;
+    transform: translateY(-1px);
+}
+
+/* 音量 */
+.music-player-volume {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 10px;
+    color: var(--text-muted, #6c757d);
+    font-size: .85rem;
+}
+
+.music-player-volume input[type="range"] {
+    flex: 1 1 auto;
+    height: 4px;
+    accent-color: var(--primary, #3498db);
+}
+
+/* 歌词：只显示当前行并高亮 */
+.music-player-lyrics {
+    min-height: 26px;
+    margin-top: 10px;
+    padding: 10px 4px 0;
+    overflow: hidden;
+    text-align: center;
+    font-size: .85rem;
+    line-height: 1.6;
+    color: var(--text-muted, #6c757d);
+    border-top: 1px solid var(--border-color, #e9ecef);
+}
+
+.music-player-lyrics .lyric-line {
+    display: none;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.music-player-lyrics .lyric-line.active {
+    display: block;
+    color: var(--primary, #3498db);
+    font-weight: 600;
+}
+
+/* 播放列表 */
+.music-player-playlist {
+    max-height: 220px;
+    overflow-y: auto;
+    margin-top: 12px;
+    border-top: 1px solid var(--border-color, #e9ecef);
+    padding-top: 8px;
+    scrollbar-width: thin;
+}
+
+.music-player-playlist-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 6px;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: background .15s ease;
+}
+
+.music-player-playlist-item:hover {
+    background: var(--primary-light, rgba(52, 152, 219, .1));
+}
+
+.music-player-playlist-item.current {
+    background: var(--primary-light, rgba(52, 152, 219, .14));
+}
+
+.music-player-playlist-item.current .name {
+    color: var(--primary, #3498db);
+    font-weight: 600;
+}
+
+.music-player-playlist-item .idx {
+    width: 20px;
+    text-align: right;
+    font-size: .7rem;
+    color: var(--text-muted, #6c757d);
+    flex: 0 0 20px;
+}
+
+.music-player-playlist-item .info {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.music-player-playlist-item .name {
+    font-size: .8rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.music-player-playlist-item .singer {
+    font-size: .7rem;
+    color: var(--text-muted, #6c757d);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.music-player-empty {
+    padding: 16px 0;
+    text-align: center;
+    color: var(--text-muted, #6c757d);
+    font-size: .8rem;
+}
+
+/* 收起到迷你栏：隐藏歌词、音量与列表，仅保留曲目信息与控制 */
+.music-player:not(.expanded) .music-player-lyrics,
+.music-player:not(.expanded) .music-player-volume,
+.music-player:not(.expanded) .music-player-playlist {
+    display: none !important;
+}
+
+.music-player:not(.expanded) .music-player-body {
+    padding: 12px 16px 14px;
+}
+
+.music-player:not(.expanded) .music-player-cover {
+    width: 44px;
+    height: 44px;
+    flex-basis: 44px;
+    border-radius: 12px;
+}
+
+.music-player:not(.expanded) .music-player-controls {
+    margin-top: 8px;
+}
+
+.music-player:not(.expanded) .music-player-btn.main {
+    width: 42px;
+    height: 42px;
+    font-size: 1.25rem;
+}
+
+@media (max-width: 576px) {
+    .music-player {
+        left: 12px;
+        right: 12px;
+        bottom: 12px;
+        width: auto;
+        max-width: none;
+        border-radius: 16px;
+    }
+
+    .music-player.docked {
+        transform: translateX(calc(100% + 12px));
+    }
+}

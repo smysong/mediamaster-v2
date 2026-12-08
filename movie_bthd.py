@@ -17,6 +17,7 @@ import argparse
 from captcha_handler import CaptchaHandler
 from pathlib import Path
 import shutil
+from site_http import SiteHttpClient, discuz_login, discuz_search
 
 # 配置日志
 os.makedirs("/tmp/log", exist_ok=True)
@@ -333,67 +334,8 @@ class MovieIndexer:
 
                 logging.info(f"总共找到 {len(search_results)} 个资源项")
 
-                # 过滤搜索结果
-                filtered_results = []
-                for result in search_results:
-                    # 检查年份是否匹配（允许年份为空）
-                    if item['年份'] and str(item['年份']) not in result['title']:
-                        continue
-                    
-                    # 检查是否包含排除关键词
-                    exclude_keywords = self.config.get("resources_exclude_keywords", "").split(',')
-                    if any(keyword.strip() in result['title'] for keyword in exclude_keywords if keyword.strip()):
-                        continue
-                    
-                    filtered_results.append(result)
-
-                logging.info(f"过滤后剩余 {len(filtered_results)} 个资源项")
-
-                # 获取首选分辨率和备选分辨率
-                preferred_resolution = self.config.get('preferred_resolution', "未知分辨率")
-                fallback_resolution = self.config.get('fallback_resolution', "未知分辨率")
-
-                # 按分辨率分类搜索结果
-                categorized_results = {
-                    "首选分辨率": [],
-                    "备选分辨率": [],
-                    "其他分辨率": []
-                }
-                for result in filtered_results:
-                    details = self.extract_details(result['title'])
-                    resolution = details['resolution']
-                    
-                    # 分类逻辑
-                    if resolution == preferred_resolution:
-                        categorized_results["首选分辨率"].append({
-                            "title": result['title'],
-                            "link": result['link'],
-                            "resolution": details['resolution'],
-                            "audio_tracks": details['audio_tracks'],
-                            "subtitles": details['subtitles'],
-                            "size": details['size'],
-                            "popularity": result['popularity']  # 添加热度数据
-                        })
-                    elif resolution == fallback_resolution:
-                        categorized_results["备选分辨率"].append({
-                            "title": result['title'],
-                            "link": result['link'],
-                            "resolution": details['resolution'],
-                            "audio_tracks": details['audio_tracks'],
-                            "subtitles": details['subtitles'],
-                            "size": details['size'],
-                            "popularity": result['popularity']  # 添加热度数据
-                        })
-                    else:
-                        categorized_results["其他分辨率"].append({
-                            "title": result['title'],
-                            "link": result['link'],
-                            "resolution": details['resolution'],
-                            "audio_tracks": details['audio_tracks'],
-                            "subtitles": details['subtitles'],
-                            "size": details['size'],
-                            "popularity": result['popularity']  # 添加热度数据
-                        })
+                # 过滤并按分辨率分类（与 HTTP 快速路径共用同一套逻辑）
+                categorized_results = self.build_categorized_results(item, search_results)
 
                 # 保存结果到 JSON 文件
                 self.save_results_to_json(item['标题'], item['年份'], categorized_results)
@@ -402,6 +344,100 @@ class MovieIndexer:
                 logging.error("搜索结果为空或加载超时")
             except Exception as e:
                 logging.error(f"搜索过程中出错: {e}")
+
+    def build_categorized_results(self, item, search_results):
+        """过滤搜索结果并按分辨率分类，Selenium 与 HTTP 快速路径共用同一套逻辑"""
+        # 过滤搜索结果
+        filtered_results = []
+        for result in search_results:
+            # 检查年份是否匹配（允许年份为空）
+            if item['年份'] and str(item['年份']) not in result['title']:
+                continue
+
+            # 检查是否包含排除关键词
+            exclude_keywords = self.config.get("resources_exclude_keywords", "").split(',')
+            if any(keyword.strip() in result['title'] for keyword in exclude_keywords if keyword.strip()):
+                continue
+
+            filtered_results.append(result)
+
+        logging.info(f"过滤后剩余 {len(filtered_results)} 个资源项")
+
+        # 获取首选分辨率和备选分辨率
+        preferred_resolution = self.config.get('preferred_resolution', "未知分辨率")
+        fallback_resolution = self.config.get('fallback_resolution', "未知分辨率")
+
+        # 按分辨率分类搜索结果
+        categorized_results = {
+            "首选分辨率": [],
+            "备选分辨率": [],
+            "其他分辨率": []
+        }
+        for result in filtered_results:
+            details = self.extract_details(result['title'])
+            resolution = details['resolution']
+
+            # 分类逻辑
+            if resolution == preferred_resolution:
+                categorized_results["首选分辨率"].append({
+                    "title": result['title'],
+                    "link": result['link'],
+                    "resolution": details['resolution'],
+                    "audio_tracks": details['audio_tracks'],
+                    "subtitles": details['subtitles'],
+                    "size": details['size'],
+                    "popularity": result['popularity']  # 添加热度数据
+                })
+            elif resolution == fallback_resolution:
+                categorized_results["备选分辨率"].append({
+                    "title": result['title'],
+                    "link": result['link'],
+                    "resolution": details['resolution'],
+                    "audio_tracks": details['audio_tracks'],
+                    "subtitles": details['subtitles'],
+                    "size": details['size'],
+                    "popularity": result['popularity']  # 添加热度数据
+                })
+            else:
+                categorized_results["其他分辨率"].append({
+                    "title": result['title'],
+                    "link": result['link'],
+                    "resolution": details['resolution'],
+                    "audio_tracks": details['audio_tracks'],
+                    "subtitles": details['subtitles'],
+                    "size": details['size'],
+                    "popularity": result['popularity']  # 添加热度数据
+                })
+
+        return categorized_results
+
+    def http_index_movies(self, all_movie_info):
+        """纯 HTTP 索引快速路径：一次登录，逐部搜索并写索引；失败时由调用方回退到 Selenium"""
+        base_url = self.config.get("bt_movie_base_url", "")
+        username = self.config.get("bt_login_username", "")
+        password = self.config.get("bt_login_password", "")
+        if not base_url:
+            raise ValueError("bt_movie_base_url 未配置，无法使用 HTTP 快速路径")
+
+        # 一次会话完成登录，后续所有电影复用该会话
+        client = SiteHttpClient(self.config, 'bthd')
+        discuz_login(client, base_url, username, password)
+        logging.info("HTTP 快速路径登录成功")
+
+        for item in all_movie_info:
+            title = item['标题']
+            year = item['年份']
+            logging.info(f"HTTP 快速路径开始搜索电影: {title}  年份: {year}")
+            search_results = discuz_search(client, base_url, f"{title} {year}")
+            if not search_results:
+                raise ValueError(f"HTTP 快速路径未搜索到结果: {title} {year}")
+            logging.info(f"HTTP 快速路径找到 {len(search_results)} 个资源项")
+
+            categorized_results = self.build_categorized_results(item, search_results)
+            self.save_results_to_json(title, year, categorized_results)
+
+        logging.info("HTTP 快速路径索引完成")
+        return True
 
     def extract_popularity(self, text):
         """
@@ -510,6 +546,14 @@ class MovieIndexer:
             logging.error("用户名和密码为系统默认值，程序将不会继续运行，请在系统设置中配置有效的用户名和密码！")
             exit(0)
 
+        # 优先尝试纯 HTTP 索引快速路径，成功则无需启动 WebDriver
+        try:
+            if self.http_index_movies(all_movie_info):
+                logging.info("HTTP 快速路径完成索引，无需启动 WebDriver")
+                return
+        except Exception as e:
+            logging.warning(f"HTTP 快速路径失败，回退到 Selenium 流程: {e}")
+
         # 初始化WebDriver
         self.setup_webdriver()
 
@@ -558,6 +602,18 @@ if __name__ == "__main__":
             logging.error("用户名和密码为系统默认值，程序将不会继续运行，请在系统设置中配置有效的用户名和密码！")
             exit(0)
 
+        # 将单个电影信息封装为列表
+        movie_info = [{"标题": args.title, "年份": str(args.year) if args.year else ""}] if args.title else []
+
+        # 优先尝试纯 HTTP 索引快速路径，成功则无需启动 WebDriver
+        if movie_info:
+            try:
+                if indexer.http_index_movies(movie_info):
+                    logging.info("HTTP 快速路径完成索引，无需启动 WebDriver")
+                    exit(0)
+            except Exception as e:
+                logging.warning(f"HTTP 快速路径失败，回退到 Selenium 流程: {e}")
+
         # 初始化 WebDriver
         indexer.setup_webdriver()
     
@@ -571,8 +627,6 @@ if __name__ == "__main__":
     
         # 执行手动搜索
         if args.title:
-            # 将单个电影信息封装为列表并调用 search 方法
-            movie_info = [{"标题": args.title, "年份": str(args.year) if args.year else ""}]
             indexer.search(search_url, movie_info)
         else:
             logging.error("手动搜索模式需要提供 --title 参数")

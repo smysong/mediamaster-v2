@@ -9,10 +9,33 @@
     <link href="/static/css/bootstrap.css" rel="stylesheet">
     <link href="/static/bootstrap-icons/bootstrap-icons.css" rel="stylesheet">
     <script src="/static/js/jquery.min.js"></script>
+    <script>
+        // 记录内容页脚本创建的定时器，软导航切换页面时统一清理
+        (function () {
+            window.__mmPageIntervals = [];
+            window.__mmPageEventSources = [];
+            var nativeSetInterval = window.setInterval;
+            window.setInterval = function () {
+                var id = nativeSetInterval.apply(window, arguments);
+                window.__mmPageIntervals.push(id);
+                return id;
+            };
+            var NativeEventSource = window.EventSource;
+            if (NativeEventSource) {
+                window.EventSource = function (url, options) {
+                    var source = new NativeEventSource(url, options);
+                    window.__mmPageEventSources.push(source);
+                    return source;
+                };
+                window.EventSource.prototype = NativeEventSource.prototype;
+            }
+        })();
+    </script>
     <link href="/static/css/variables.css" rel="stylesheet">
     <link href="/static/css/style.css" rel="stylesheet">
     <link href="/static/css/page-styles.css" rel="stylesheet">
     <link href="/static/css/ui-components.css" rel="stylesheet">
+    <link href="/static/css/music-player.css" rel="stylesheet">
 </head>
 <body>
     <!-- Toast 消息通知 -->
@@ -110,6 +133,12 @@
                             <a class="nav-link {% if request.path == url_for('manual_search') %}active{% endif %}" href="{{ url_for('manual_search') }}">
                                 <i class="bi bi-search"></i>
                                 资源搜索
+                            </a>
+                        </li>
+                        <li class="nav-item">
+                            <a class="nav-link {% if request.path == url_for('music_page') %}active{% endif %}" href="{{ url_for('music_page') }}">
+                                <i class="bi bi-music-note-beamed"></i>
+                                音乐下载
                             </a>
                         </li>
                         <li class="nav-item">
@@ -264,9 +293,70 @@
         <div class="loading-text" id="loading-text">请稍后...</div>
     </div>
 
+    <!-- 全局悬浮播放器（所有页面可用） -->
+    <div class="music-player" id="music-player-root">
+        <div class="music-player-dock-tab" id="music-player-dock-tab" title="展开播放器">
+            <i class="bi bi-music-note-beamed"></i>
+        </div>
+        <div class="music-player-body">
+            <div class="music-player-top">
+                <img id="music-player-cover" class="music-player-cover" alt="">
+                <div class="music-player-meta">
+                    <div id="music-player-title" class="music-player-title">未播放</div>
+                    <div id="music-player-artist" class="music-player-artist">—</div>
+                </div>
+                <div class="music-player-actions">
+                    <button type="button" class="music-player-icon-btn" id="music-player-handle" title="展开/收起播放器">
+                        <i class="bi bi-chevron-up"></i>
+                    </button>
+                    <button type="button" class="music-player-icon-btn" id="music-player-close" title="关闭播放器">
+                        <i class="bi bi-x-lg"></i>
+                    </button>
+                </div>
+            </div>
+
+            <div class="music-player-progress" id="music-player-progress" title="点击/拖动调整进度">
+                <div class="music-player-progress-track">
+                    <div class="music-player-progress-bar" id="music-player-progress-bar"></div>
+                    <div class="music-player-progress-dot" id="music-player-progress-dot"></div>
+                </div>
+            </div>
+            <div class="music-player-time">
+                <span id="music-player-current">00:00</span>
+                <span id="music-player-total">00:00</span>
+            </div>
+
+            <div class="music-player-controls">
+                <button type="button" class="music-player-btn" id="music-player-list-btn" title="播放列表">
+                    <i class="bi bi-music-note-list"></i>
+                </button>
+                <button type="button" class="music-player-btn" id="music-player-prev" title="上一曲">
+                    <i class="bi bi-skip-backward-fill"></i>
+                </button>
+                <button type="button" class="music-player-btn main" id="music-player-play" title="播放">
+                    <i class="bi bi-play-fill"></i>
+                </button>
+                <button type="button" class="music-player-btn" id="music-player-next" title="下一曲">
+                    <i class="bi bi-skip-forward-fill"></i>
+                </button>
+            </div>
+
+            <div class="music-player-volume">
+                <i class="bi bi-volume-down"></i>
+                <input type="range" id="music-player-volume" class="form-range" min="0" max="1" step="0.05" value="0.9">
+                <i class="bi bi-volume-up"></i>
+            </div>
+
+            <div class="music-player-lyrics" id="music-player-lyrics">暂无歌词</div>
+            <div class="music-player-playlist" id="music-player-playlist" style="display: none;"></div>
+        </div>
+        <audio id="music-audio" preload="none"></audio>
+    </div>
+
 <script src="/static/js/popper.min.js"></script>
 <script src="/static/js/bootstrap.bundle.js"></script>
 <script src="/static/js/marked.min.js"></script>
+<script src="/static/js/music-player.js"></script>
 <script>
     // 显示Toast消息的函数
     function showToast(message, type = 'info') {
@@ -698,6 +788,106 @@
                 const current = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
                 setTheme(current === 'dark' ? 'light' : 'dark');
             });
+        });
+    })();
+</script>
+
+<script>
+    // 侧边栏软导航：只替换内容区，避免整页刷新导致悬浮播放器中断
+    (function () {
+        'use strict';
+        var content = document.querySelector('main.content');
+        if (!content || !window.fetch || !window.history || !history.pushState) return;
+
+        function clearPageTimers() {
+            (window.__mmPageIntervals || []).forEach(function (id) { window.clearInterval(id); });
+            window.__mmPageIntervals = [];
+            (window.__mmPageEventSources || []).forEach(function (source) {
+                try { source.close(); } catch (e) { /* 忽略 */ }
+            });
+            window.__mmPageEventSources = [];
+        }
+
+        function executeScripts(container) {
+            Array.prototype.slice.call(container.querySelectorAll('script')).forEach(function (old) {
+                if (old.src) return;
+                var script = document.createElement('script');
+                script.textContent = old.textContent;
+                old.parentNode.replaceChild(script, old);
+            });
+        }
+
+        function applyActive(path) {
+            document.querySelectorAll('#sidebarMenu .nav-link').forEach(function (link) {
+                var href = link.getAttribute('href');
+                if (!href || href.charAt(0) === '#' || href.indexOf('/logout') === 0) return;
+                var target;
+                try { target = new URL(href, location.origin).pathname; } catch (e) { return; }
+                link.classList.toggle('active', target === path);
+            });
+        }
+
+        function softNavigate(url, push) {
+            var target;
+            try { target = new URL(url, location.href); } catch (e) { location.href = url; return; }
+            if (target.origin !== location.origin) { location.href = url; return; }
+
+            fetch(target.pathname + target.search, {
+                credentials: 'same-origin',
+                headers: { 'X-Requested-With': 'XMLHttpRequest' }
+            }).then(function (response) {
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+                return response.text();
+            }).then(function (html) {
+                var doc = new DOMParser().parseFromString(html, 'text/html');
+                var newMain = doc.querySelector('main.content');
+                if (!newMain) throw new Error('no-content');
+
+                clearPageTimers();
+
+                // 清理可能残留的模态框遮罩
+                document.querySelectorAll('.modal-backdrop').forEach(function (node) { node.remove(); });
+                document.body.classList.remove('modal-open');
+                document.body.style.removeProperty('overflow');
+                document.body.style.removeProperty('padding-right');
+
+                content.innerHTML = newMain.innerHTML;
+                executeScripts(content);
+                if (doc.title) document.title = doc.title;
+                applyActive(target.pathname);
+                if (push) history.pushState({ mmSoftNav: true }, '', target.pathname + target.search);
+                window.scrollTo(0, 0);
+            }).catch(function () {
+                location.href = url;
+            });
+        }
+
+        document.addEventListener('click', function (event) {
+            if (event.defaultPrevented || event.button !== 0 ||
+                event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+            var link = event.target.closest ? event.target.closest('a') : null;
+            if (!link) return;
+            if (link.target && link.target !== '_self') return;
+            if (link.hasAttribute('download')) return;
+            var inSidebar = !!link.closest('#sidebarMenu');
+            var isBrand = link.classList.contains('navbar-brand');
+            if (!inSidebar && !isBrand) return;
+            if (link.classList.contains('logout') || (link.getAttribute('href') || '').indexOf('/logout') === 0) return;
+            var href = link.getAttribute('href');
+            if (!href || href.charAt(0) === '#' || href.indexOf('javascript:') === 0) return;
+            var url;
+            try { url = new URL(href, location.href); } catch (e) { return; }
+            if (url.origin !== location.origin) return;
+            event.preventDefault();
+            if (url.pathname === location.pathname && url.search === location.search) {
+                window.scrollTo(0, 0);
+                return;
+            }
+            softNavigate(url.pathname + url.search, true);
+        });
+
+        window.addEventListener('popstate', function () {
+            softNavigate(location.pathname + location.search, false);
         });
     })();
 </script>

@@ -19,6 +19,7 @@ from urllib.parse import quote
 from captcha_handler import CaptchaHandler
 from pathlib import Path
 import shutil
+from site_http import SiteHttpClient, btys_search
 
 # 配置日志
 os.makedirs("/tmp/log", exist_ok=True)
@@ -875,6 +876,247 @@ class MediaIndexer:
 
         return details
 
+    def _http_year_matches(self, expected_year, resource_title):
+        """HTTP 搜索结果没有单独的年份字段，仅在标题含年份时校验
+
+        资源标题里可能同时出现多个年份（如 2019.CHN.BluRay.2160p 与
+        [19.07GB] 之类），因此只要标题中出现期望年份即视为匹配。
+        """
+        if not expected_year:
+            return True
+        text = str(resource_title or "")
+        years = re.findall(r'(?:19|20)\d{2}', text)
+        if not years:
+            return True
+        return str(expected_year) in years
+
+    def _btys_http_collect_rows(self, client, base_url, keyword, expected_year):
+        """搜索 BTYS 并进入详情页，返回资源行列表。
+
+        与原 Selenium 实现保持一致：搜索页只给出影片卡片，真正的种子
+        资源在详情页的 ``.module-row-info`` 中，每行的链接指向
+        ``/tdown/{id}.html`` 下载页。
+
+        搜索卡片不含年份，且标题匹配允许前缀命中（如「流浪地球」会命中
+        「流浪地球2」），因此这里按候选顺序逐个进入详情页，并只保留资源
+        行年份与期望年份一致的条目。
+        """
+        from site_http import btys_detail_resources
+
+        cards = btys_search(client, base_url, keyword)
+        # 完全等价的卡片优先，避免「流浪地球」被「流浪地球2」抢先命中
+        exact_cards = [c for c in cards
+                       if self.normalize_title_for_matching(c.get("title"))
+                       == self.normalize_title_for_matching(keyword)]
+        ordered = exact_cards + [c for c in cards if c not in exact_cards]
+
+        rows = []
+        seen_links = set()
+        for card in ordered:
+            card_title = str(card.get("title") or "").strip()
+            if not card_title:
+                continue
+            if not self.is_title_match(keyword, card_title):
+                continue
+            # 卡片标题本身已含其它年份时直接跳过（如「流浪地球2」对 2019）
+            card_years = re.findall(r'(?:19|20)\d{2}', card_title)
+            if card_years and str(expected_year) not in card_years:
+                continue
+            try:
+                detail_rows = btys_detail_resources(client, card.get("link"))
+            except Exception as e:
+                logging.debug(f"HTTP 读取 BTYS 详情页失败 {card.get('link')}: {e}")
+                continue
+            matched = []
+            for row in detail_rows:
+                link = row.get("link") or ""
+                if not link or link in seen_links:
+                    continue
+                row_title = str(row.get("title") or "")
+                if not self._http_year_matches(expected_year, row_title):
+                    continue
+                seen_links.add(link)
+                matched.append(row)
+            if matched:
+                rows.extend(matched)
+                break
+        return rows
+
+    def http_index_movies(self, all_movie_info, client=None, base_url=None):
+        """通过纯 HTTP 搜索结果建立电影索引，返回成功保存的条目数"""
+        client = client or SiteHttpClient(self.config, 'btys')
+        base_url = base_url or self.config.get("btys_base_url", "")
+        indexed_count = 0
+        preferred_resolution = self.config.get('preferred_resolution', "未知分辨率")
+        fallback_resolution = self.config.get('fallback_resolution', "未知分辨率")
+        exclude_keywords_str = self.config.get("resources_exclude_keywords", "")
+        exclude_keywords = [kw.strip() for kw in exclude_keywords_str.split(',') if kw.strip()] if exclude_keywords_str else []
+
+        for item in all_movie_info:
+            logging.info(f"HTTP 搜索电影: {item['标题']}  年份: {item['年份']}")
+            try:
+                resources = self._btys_http_collect_rows(
+                    client, base_url, item['标题'], item['年份'])
+            except Exception as e:
+                logging.warning(f"HTTP 搜索电影失败: {item['标题']}: {e}")
+                continue
+
+            categorized_results = {
+                "首选分辨率": [],
+                "备选分辨率": [],
+                "其他分辨率": []
+            }
+            for res in resources:
+                resource_title = str(res.get("title") or "").strip()
+                if not resource_title:
+                    continue
+                # 卡片层面的标题/年份匹配已在采集阶段完成，资源标题是发布名
+                # （可能是英文名），此处不再重复过滤
+                if not self._http_year_matches(item['年份'], resource_title):
+                    logging.debug(f"HTTP 结果年份不匹配，跳过: {resource_title}")
+                    continue
+                if any(keyword in resource_title for keyword in exclude_keywords):
+                    logging.debug(f"跳过包含排除关键词的资源: {resource_title}")
+                    continue
+
+                details = self.extract_details_movie(resource_title)
+                resolution = details["resolution"]
+                result = {
+                    "title": resource_title,
+                    "link": res.get("link", ""),
+                    "resolution": resolution,
+                    "audio_tracks": details["audio_tracks"],
+                    "subtitles": details["subtitles"],
+                    "size": details.get("size", "未知大小"),
+                    "popularity": res.get("popularity", 0)
+                }
+                if resolution == preferred_resolution:
+                    categorized_results["首选分辨率"].append(result)
+                elif resolution == fallback_resolution:
+                    categorized_results["备选分辨率"].append(result)
+                else:
+                    categorized_results["其他分辨率"].append(result)
+
+            if any(categorized_results.values()):
+                logging.debug(f"HTTP 分类结果: {categorized_results}")
+                self.save_results_to_json(
+                    title=item['标题'],
+                    year=item['年份'],
+                    categorized_results=categorized_results
+                )
+                indexed_count += 1
+            else:
+                logging.info(f"HTTP 路径未找到匹配的电影资源: {item['标题']} ({item['年份']})")
+        return indexed_count
+
+    def http_index_tvshows(self, all_tv_info, client=None, base_url=None):
+        """通过纯 HTTP 搜索结果建立电视节目索引，返回成功保存的条目数"""
+        client = client or SiteHttpClient(self.config, 'btys')
+        base_url = base_url or self.config.get("btys_base_url", "")
+        indexed_count = 0
+        preferred_resolution = self.config.get('preferred_resolution', "未知分辨率")
+        fallback_resolution = self.config.get('fallback_resolution', "未知分辨率")
+        exclude_keywords_str = self.config.get("resources_exclude_keywords", "")
+        exclude_keywords = [kw.strip() for kw in exclude_keywords_str.split(',') if kw.strip()] if exclude_keywords_str else []
+
+        for item in all_tv_info:
+            logging.info(f"HTTP 搜索电视节目: {item['剧集']} 年份: {item['年份']} 季: {item['季']}")
+            try:
+                resources = self._btys_http_collect_rows(
+                    client, base_url, item['剧集'], item['年份'])
+            except Exception as e:
+                logging.warning(f"HTTP 搜索电视节目失败: {item['剧集']}: {e}")
+                continue
+
+            categorized_results = {
+                "首选分辨率": {
+                    "单集": [],
+                    "集数范围": [],
+                    "全集": []
+                },
+                "备选分辨率": {
+                    "单集": [],
+                    "集数范围": [],
+                    "全集": []
+                },
+                "其他分辨率": {
+                    "单集": [],
+                    "集数范围": [],
+                    "全集": []
+                }
+            }
+            for res in resources:
+                resource_title = str(res.get("title") or "").strip()
+                if not resource_title:
+                    continue
+                # 卡片层面的标题/年份匹配已在采集阶段完成，资源标题是发布名
+                # （可能是英文名），此处不再重复过滤
+                if not self._http_year_matches(item['年份'], resource_title):
+                    logging.debug(f"HTTP 结果年份不匹配，跳过: {resource_title}")
+                    continue
+                if any(keyword in resource_title for keyword in exclude_keywords):
+                    logging.debug(f"跳过包含排除关键词的资源: {resource_title}")
+                    continue
+
+                details = self.extract_details_tvshow(resource_title)
+                resolution = details["resolution"]
+                episode_type = details["episode_type"]
+                if episode_type == "未知集数":
+                    logging.debug(f"跳过未知集数的资源: {resource_title}")
+                    continue
+                result = {
+                    "title": resource_title,
+                    "link": res.get("link", ""),
+                    "resolution": resolution,
+                    "start_episode": details["start_episode"],
+                    "end_episode": details["end_episode"],
+                    "size": details.get("size", "未知大小"),
+                    "popularity": res.get("popularity", 0)
+                }
+                if resolution == preferred_resolution:
+                    categorized_results["首选分辨率"][episode_type].append(result)
+                elif resolution == fallback_resolution:
+                    categorized_results["备选分辨率"][episode_type].append(result)
+                else:
+                    categorized_results["其他分辨率"][episode_type].append(result)
+
+            if any(any(episodes) for episodes in categorized_results.values()):
+                logging.debug(f"HTTP 分类结果: {categorized_results}")
+                self.save_results_to_json(
+                    title=item['剧集'],
+                    year=item['年份'],
+                    categorized_results=categorized_results,
+                    season=item['季']
+                )
+                indexed_count += 1
+            else:
+                logging.info(f"HTTP 路径未找到匹配的电视节目资源: {item['剧集']} ({item['年份']})")
+        return indexed_count
+
+    def try_http_index(self, base_url=None, all_movie_info=None, all_tv_info=None):
+        """尝试纯 HTTP 快速路径，建立索引则返回 True，否则回退 Selenium"""
+        try:
+            base_url = base_url or self.config.get("btys_base_url", "")
+            if not base_url:
+                logging.warning("未配置 btys_base_url，HTTP 快速路径不可用")
+                return False
+            if all_movie_info is None and all_tv_info is None:
+                all_movie_info = self.extract_movie_info()
+                all_tv_info = self.extract_tv_info()
+            client = SiteHttpClient(self.config, 'btys')
+            indexed_count = 0
+            if all_movie_info:
+                indexed_count += self.http_index_movies(all_movie_info, client, base_url)
+            if all_tv_info:
+                indexed_count += self.http_index_tvshows(all_tv_info, client, base_url)
+            if indexed_count:
+                logging.info(f"HTTP 快速路径完成 {indexed_count} 条索引，无需启动 WebDriver")
+                return True
+            logging.info("HTTP 快速路径未建立任何索引，回退 Selenium")
+        except Exception as e:
+            logging.warning(f"HTTP 快速路径异常，回退 Selenium: {e}")
+        return False
+
     def run(self):
         # 加载配置文件
         self.load_config()
@@ -899,11 +1141,17 @@ class MediaIndexer:
             logging.info("数据库中没有有效订阅，无需执行后续操作")
             exit(0)  # 退出程序
 
+        # 获取基础 URL
+        btys_base_url = self.config.get("btys_base_url", "")
+
+        # 优先尝试纯 HTTP 快速路径，成功则无需启动 WebDriver
+        if self.try_http_index(btys_base_url, all_movie_info, all_tv_info):
+            logging.info("HTTP 快速路径已完成索引，跳过 WebDriver 初始化")
+            return
+
         # 初始化WebDriver
         self.setup_webdriver()
 
-        # 获取基础 URL
-        btys_base_url = self.config.get("btys_base_url", "")
         search_url = f"{btys_base_url}/search/"
 
         # 使用新的 CaptchaHandler 检查滑动验证码
@@ -948,22 +1196,16 @@ if __name__ == "__main__":
             logging.info("站点已被禁用，立即退出。")
             exit(0)
 
-        # 初始化 WebDriver
-        indexer.setup_webdriver()
-    
         # 获取基础 URL
         btys_base_url = indexer.config.get("btys_base_url", "")
-        search_url = f"{btys_base_url}/search/"
-    
-        # 使用新的 CaptchaHandler 检查滑动验证码
-        indexer.site_captcha(btys_base_url)
-    
-        # 执行手动搜索
+
+        # 准备手动搜索的订阅信息
+        movie_info = []
+        tv_info = []
         if args.type == "movie":
             if args.title:
                 # 确保年份为字符串类型
                 movie_info = [{"标题": args.title, "年份": str(args.year)}]
-                indexer.search_movie(search_url, movie_info)
             else:
                 logging.error("手动搜索电影模式需要提供 --title 参数")
         elif args.type == "tv":
@@ -975,12 +1217,30 @@ if __name__ == "__main__":
                     "季": str(args.season) if args.season else "",
                     "缺失集数": [ep.strip() for ep in args.episodes.split(",")] if args.episodes else []
                 }]
-                indexer.search_tvshow(search_url, tv_info)
             else:
                 logging.error("手动搜索电视节目模式需要提供 --title 参数")
         else:
             logging.error("手动搜索模式需要指定 --type 参数为 movie 或 tv")
-    
+
+        # 优先尝试纯 HTTP 快速路径，成功则无需启动 WebDriver
+        if (movie_info or tv_info) and indexer.try_http_index(btys_base_url, movie_info, tv_info):
+            logging.info("HTTP 快速路径已完成索引，跳过 WebDriver 初始化")
+            exit(0)
+
+        # 初始化 WebDriver
+        indexer.setup_webdriver()
+
+        search_url = f"{btys_base_url}/search/"
+
+        # 使用新的 CaptchaHandler 检查滑动验证码
+        indexer.site_captcha(btys_base_url)
+
+        # 执行手动搜索
+        if movie_info:
+            indexer.search_movie(search_url, movie_info)
+        elif tv_info:
+            indexer.search_tvshow(search_url, tv_info)
+
         # 清理工作，关闭浏览器
         indexer.driver.quit()
         logging.info("WebDriver关闭完成")

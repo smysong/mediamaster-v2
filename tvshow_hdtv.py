@@ -15,6 +15,7 @@ import os
 import re
 import argparse
 from captcha_handler import CaptchaHandler
+from site_http import SiteHttpClient, discuz_login, discuz_search
 from pathlib import Path
 import shutil
 
@@ -266,6 +267,98 @@ class TvshowIndexer:
         logging.debug("读取订阅电视节目信息和缺失的集数信息完成")
         return all_tv_info
 
+    def filter_and_categorize_results(self, item, search_results):
+        """按年份和排除关键词过滤结果，并使用 extract_details 分类"""
+        # 过滤搜索结果
+        filtered_results = []
+        for result in search_results:
+            # 检查年份是否匹配
+            if item['年份'] and item['年份'] not in result['title']:
+                continue
+
+            # 检查是否包含排除关键词
+            exclude_keywords = self.config.get("resources_exclude_keywords", "").split(',')
+            if any(keyword.strip() in result['title'] for keyword in exclude_keywords if keyword.strip()):
+                continue
+
+            filtered_results.append(result)
+
+        logging.info(f"过滤后剩余 {len(filtered_results)} 个资源项")
+
+        # 获取首选分辨率和备选分辨率
+        preferred_resolution = self.config.get('preferred_resolution', "未知分辨率")
+        fallback_resolution = self.config.get('fallback_resolution', "未知分辨率")
+
+        # 按分辨率和类型（单集、集数范围、全集）分类搜索结果
+        categorized_results = {
+            "首选分辨率": {
+                "单集": [],
+                "集数范围": [],
+                "全集": []
+            },
+            "备选分辨率": {
+                "单集": [],
+                "集数范围": [],
+                "全集": []
+            },
+            "其他分辨率": {
+                "单集": [],
+                "集数范围": [],
+                "全集": []
+            }
+        }
+        for result in filtered_results:
+            details = self.extract_details(result['title'])
+            resolution = details['resolution']
+            episode_type = details['episode_type']
+
+            # 如果集数类型为未知，跳过该结果
+            if episode_type == "未知集数":
+                logging.warning(f"跳过未知集数的资源: {result['title']}")
+                continue
+
+            # 根据分辨率和类型分类
+            if resolution == preferred_resolution:
+                categorized_results["首选分辨率"][episode_type].append({
+                    "title": result['title'],
+                    "link": result['link'],
+                    "resolution": details['resolution'],
+                    "start_episode": details['start_episode'],
+                    "end_episode": details['end_episode'],
+                    "size": details['size'],
+                    "popularity": result['popularity']  # 添加热度数据
+                })
+            elif resolution == fallback_resolution:
+                categorized_results["备选分辨率"][episode_type].append({
+                    "title": result['title'],
+                    "link": result['link'],
+                    "resolution": details['resolution'],
+                    "start_episode": details['start_episode'],
+                    "end_episode": details['end_episode'],
+                    "size": details['size'],
+                    "popularity": result['popularity']  # 添加热度数据
+                })
+            else:
+                categorized_results["其他分辨率"][episode_type].append({
+                    "title": result['title'],
+                    "link": result['link'],
+                    "resolution": details['resolution'],
+                    "start_episode": details['start_episode'],
+                    "end_episode": details['end_episode'],
+                    "size": details['size'],
+                    "popularity": result['popularity']  # 添加热度数据
+                })
+
+        return categorized_results
+
+    def has_categorized_results(self, categorized_results):
+        """判断分类结果中是否至少包含一个可用资源"""
+        return any(
+            categories.get(episode_type)
+            for categories in categorized_results.values()
+            for episode_type in ("单集", "集数范围", "全集")
+        )
+
     def search(self, search_url, all_tv_info):
         """搜索剧集并整理结果"""
         for item in all_tv_info:
@@ -338,85 +431,8 @@ class TvshowIndexer:
 
                 logging.info(f"总共找到 {len(search_results)} 个资源项")
 
-                # 过滤搜索结果
-                filtered_results = []
-                for result in search_results:
-                    # 检查年份是否匹配
-                    if item['年份'] and item['年份'] not in result['title']:
-                        continue
-
-                    # 检查是否包含排除关键词
-                    exclude_keywords = self.config.get("resources_exclude_keywords", "").split(',')
-                    if any(keyword.strip() in result['title'] for keyword in exclude_keywords if keyword.strip()):
-                        continue
-
-                    filtered_results.append(result)
-
-                logging.info(f"过滤后剩余 {len(filtered_results)} 个资源项")
-
-                # 获取首选分辨率和备选分辨率
-                preferred_resolution = self.config.get('preferred_resolution', "未知分辨率")
-                fallback_resolution = self.config.get('fallback_resolution', "未知分辨率")
-
-                # 按分辨率和类型（单集、集数范围、全集）分类搜索结果
-                categorized_results = {
-                    "首选分辨率": {
-                        "单集": [],
-                        "集数范围": [],
-                        "全集": []
-                    },
-                    "备选分辨率": {
-                        "单集": [],
-                        "集数范围": [],
-                        "全集": []
-                    },
-                    "其他分辨率": {
-                        "单集": [],
-                        "集数范围": [],
-                        "全集": []
-                    }
-                }
-                for result in filtered_results:
-                    details = self.extract_details(result['title'])
-                    resolution = details['resolution']
-                    episode_type = details['episode_type']
-
-                    # 如果集数类型为未知，跳过该结果
-                    if episode_type == "未知集数":
-                        logging.warning(f"跳过未知集数的资源: {result['title']}")
-                        continue
-
-                    # 根据分辨率和类型分类
-                    if resolution == preferred_resolution:
-                        categorized_results["首选分辨率"][episode_type].append({
-                            "title": result['title'],
-                            "link": result['link'],
-                            "resolution": details['resolution'],
-                            "start_episode": details['start_episode'],
-                            "end_episode": details['end_episode'],
-                            "size": details['size'],
-                            "popularity": result['popularity']  # 添加热度数据
-                        })
-                    elif resolution == fallback_resolution:
-                        categorized_results["备选分辨率"][episode_type].append({
-                            "title": result['title'],
-                            "link": result['link'],
-                            "resolution": details['resolution'],
-                            "start_episode": details['start_episode'],
-                            "end_episode": details['end_episode'],
-                            "size": details['size'],
-                            "popularity": result['popularity']  # 添加热度数据
-                        })
-                    else:
-                        categorized_results["其他分辨率"][episode_type].append({
-                            "title": result['title'],
-                            "link": result['link'],
-                            "resolution": details['resolution'],
-                            "start_episode": details['start_episode'],
-                            "end_episode": details['end_episode'],
-                            "size": details['size'],
-                            "popularity": result['popularity']  # 添加热度数据
-                        })
+                # 复用统一的过滤与分类逻辑
+                categorized_results = self.filter_and_categorize_results(item, search_results)
 
                 # 保存结果到 JSON 文件
                 self.save_results_to_json(item['剧集'], item['季'], item['年份'], categorized_results)
@@ -425,6 +441,49 @@ class TvshowIndexer:
                 logging.error("搜索结果为空或加载超时")
             except Exception as e:
                 logging.error(f"搜索过程中出错: {e}")
+
+    def http_index_tvshows(self, all_tv_info):
+        """纯 HTTP 索引快速路径：一次登录会话后逐个搜索剧集并保存索引。
+
+        成功返回 True；配置不全或无有效资源返回 False；其它异常向上抛出，
+        由调用方记录日志并回退到原 Selenium 流程。
+        """
+        base_url = self.config.get("bt_tv_base_url", "")
+        username = self.config.get("bt_login_username", "")
+        password = self.config.get("bt_login_password", "")
+        if not base_url or not username or not password:
+            logging.info("HTTP 快速路径缺少站点地址或登录配置，回退到 Selenium 流程")
+            return False
+
+        client = SiteHttpClient(self.config, 'hdtv')
+        discuz_login(client, base_url, username, password)
+        logging.info("HTTP 快速路径登录成功")
+
+        categorized_items = []
+        has_results = False
+        for item in all_tv_info:
+            logging.info(f"HTTP 快速路径搜索剧集: {item['剧集']}  年份: {item['年份']}  季: {item['季']}")
+            search_query = f"{item['剧集']} {item['年份']}".strip()
+            logging.debug(f"HTTP 快速路径搜索关键词: {search_query}")
+
+            search_results = discuz_search(client, base_url, search_query)
+            logging.info(f"HTTP 快速路径找到 {len(search_results)} 个资源项")
+
+            # 与 Selenium 流程使用完全相同的过滤和分类逻辑
+            categorized_results = self.filter_and_categorize_results(item, search_results)
+            if self.has_categorized_results(categorized_results):
+                has_results = True
+            categorized_items.append((item, categorized_results))
+
+        if not has_results:
+            logging.info("HTTP 快速路径未找到任何有效资源，回退到 Selenium 流程")
+            return False
+
+        for item, categorized_results in categorized_items:
+            self.save_results_to_json(item['剧集'], item['季'], item['年份'], categorized_results)
+
+        logging.info("HTTP 快速路径索引完成")
+        return True
 
     def extract_popularity(self, text):
         """
@@ -564,6 +623,14 @@ class TvshowIndexer:
             logging.error("用户名和密码为系统默认值，程序将不会继续运行，请在系统设置中配置有效的用户名和密码！")
             exit(0)
 
+        # 优先尝试纯 HTTP 索引快速路径，成功则无需启动浏览器
+        try:
+            if self.http_index_tvshows(all_tv_info):
+                logging.info("HTTP 快速路径完成，跳过 WebDriver 初始化")
+                return
+        except Exception as e:
+            logging.warning(f"HTTP 快速路径失败，回退到 Selenium 流程: {e}")
+
         # 初始化WebDriver
         self.setup_webdriver()
 
@@ -618,6 +685,22 @@ if __name__ == "__main__":
             logging.error("用户名和密码为系统默认值，程序将不会继续运行，请在系统设置中配置有效的用户名和密码！")
             exit(0)
 
+        # 手动搜索的剧集信息
+        tv_info = [{
+            "剧集": args.title,
+            "年份": str(args.year) if args.year else "",  # 年份为空时传递空字符串
+            "季": str(args.season) if args.season else "",  # 季数为空时传递空字符串
+            "缺失集数": []  # 手动搜索时不指定缺失集数
+        }]
+
+        # 优先尝试纯 HTTP 索引快速路径，成功则无需启动浏览器
+        try:
+            if indexer.http_index_tvshows(tv_info):
+                logging.info("HTTP 快速路径完成，跳过 WebDriver 初始化")
+                exit(0)
+        except Exception as e:
+            logging.warning(f"HTTP 快速路径失败，回退到 Selenium 流程: {e}")
+
         # 初始化 WebDriver
         indexer.setup_webdriver()
 
@@ -630,12 +713,6 @@ if __name__ == "__main__":
         indexer.login(login_url, indexer.config["bt_login_username"], indexer.config["bt_login_password"])
 
         # 执行手动搜索
-        tv_info = [{
-            "剧集": args.title,
-            "年份": str(args.year) if args.year else "",  # 年份为空时传递空字符串
-            "季": str(args.season) if args.season else "",  # 季数为空时传递空字符串
-            "缺失集数": []  # 手动搜索时不指定缺失集数
-        }]
         indexer.search(search_url, tv_info)
 
         # 清理工作，关闭浏览器

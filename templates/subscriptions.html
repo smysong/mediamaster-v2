@@ -297,18 +297,18 @@
 
 <script>
     // 全局变量用于跟踪事件是否已绑定
-    let isEventBound = false;
+    var isEventBound = false;
     // 存储电视剧各季的年份信息
-    let tvSeasonYears = {};
+    var tvSeasonYears = {};
     // 存储所有搜索结果
-    let allSearchResults = [];
+    var allSearchResults = [];
     // 当前页码
-    let currentPage = 1;
+    var currentPage = 1;
     // 每页显示的结果数
-    const resultsPerPage = 8;
+    var resultsPerPage = 8;
 
     // 页面加载完成后绑定回车键事件，确保在任何状态下都能使用回车键搜索
-    document.addEventListener('DOMContentLoaded', function() {
+    function initSubscriptionsPage() {
         const titleInput = document.getElementById('title');
         if (titleInput) {
             titleInput.addEventListener('keypress', function(e) {
@@ -318,7 +318,12 @@
                 }
             });
         }
-    });
+    }
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', initSubscriptionsPage);
+    } else {
+        initSubscriptionsPage();
+    }
 
     // 模态框显示事件
     document.getElementById('addSubscriptionModal').addEventListener('shown.bs.modal', function () {

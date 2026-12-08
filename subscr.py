@@ -42,6 +42,12 @@ class DouBanRSSParser:
         self.load_config()
         self.cookie = self.config.get("douban_cookie", "")
         self.douban_user_ids = self.config.get("douban_user_ids", "your_douban_id")  # 修改为读取用户ID列表
+        # 有效的豆瓣用户 ID（去掉占位符与空白）。用它区分「用户主动取消订阅」
+        # 和「配了 ID 但网络失败」两种情况，避免误删或残留。
+        self.valid_user_ids = [
+            uid.strip() for uid in str(self.douban_user_ids or '').split(',')
+            if uid.strip() and uid.strip() != "your_douban_id"
+        ]
         self.db_path = '/config/data.db'
         self.pcheaders = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/105.0.0.0 Safari/537.36 Edg/105.0.1343.27",
@@ -75,21 +81,27 @@ class DouBanRSSParser:
         }
         
         # 解析多个用户ID
-        user_ids = [uid.strip() for uid in self.douban_user_ids.split(',') if uid.strip() and uid.strip() != "your_douban_id"]
+        user_ids = self.valid_user_ids
         all_rss_data = []
-        
+        success_count = 0
+
         for user_id in user_ids:
             rss_url = f"https://www.douban.com/feed/people/{user_id}/interests"
             try:
                 response = requests.get(rss_url, headers=headers, timeout=10)
                 if response.status_code == 200:
+                    success_count += 1
                     logging.info(f"成功获取豆瓣用户 {user_id} 的兴趣数据")
                     all_rss_data.append(response.text)
                 else:
                     logging.error(f"获取豆瓣用户 {user_id} 的兴趣数据失败，状态码: {response.status_code}")
             except requests.RequestException as e:
                 logging.error(f"请求豆瓣用户 {user_id} 的兴趣数据时发生错误: {e}")
-        
+
+        # 全部请求都失败时返回 None，让 run() 保守保留旧数据（避免网络抖动误删）；
+        # 请求成功但 RSS 无兴趣项时返回空列表，表示用户确实清空了想看。
+        if user_ids and success_count == 0:
+            return None
         return all_rss_data
 
     def parse_rss_data(self, rss_data_list):
@@ -246,6 +258,23 @@ class DouBanRSSParser:
         except sqlite3.Error as e:
             logging.error(f"插入数据库时发生错误: {e}")
 
+    def clear_all_subscription_data(self):
+        """清空所有豆瓣订阅数据与待下载队列。
+
+        用于用户取消全部豆瓣订阅（douban_user_ids 为空）的场景。
+        必须同时清理这四张表：只删 RSS_* 而不删 MISS_* 的话，
+        check_subscr.py 仍可能依据残留 MISS_* 继续触发下载。
+        """
+        cursor = self.db_connection.cursor()
+        try:
+            for table in ('RSS_MOVIES', 'RSS_TVS', 'MISS_MOVIES', 'MISS_TVS'):
+                cursor.execute(f'DELETE FROM {table}')
+            self.db_connection.commit()
+            logging.info("已清空豆瓣订阅及待下载队列（RSS_MOVIES/RSS_TVS/MISS_MOVIES/MISS_TVS）")
+        except sqlite3.Error as e:
+            self.db_connection.rollback()
+            logging.error(f"清空豆瓣订阅数据失败: {e}")
+
     def delete_old_data(self, existing_douban_ids, new_douban_ids):
         cursor = self.db_connection.cursor()
         old_douban_ids = existing_douban_ids - new_douban_ids
@@ -394,6 +423,20 @@ class DouBanRSSParser:
 
     def run(self):
         rss_data_list = self.fetch_rss_data()  # 获取所有用户的RSS数据
+
+        # 没有配置任何有效豆瓣 ID：用户主动取消订阅。
+        # 必须清空 RSS 订阅表以及待下载队列，否则旧数据会被 check_subscr.py
+        # 重新转成 MISS_MOVIES / MISS_TVS，造成「删除→恢复→下载」无限循环。
+        if not self.valid_user_ids:
+            logging.info("未配置有效的豆瓣用户 ID，清空所有豆瓣订阅数据")
+            self.clear_all_subscription_data()
+            return
+
+        if rss_data_list is None:
+            # 配置了 ID 但所有请求都失败：保守保留旧订阅，等下次同步再试
+            logging.error("未能获取豆瓣兴趣数据（网络或风控原因），保留现有订阅数据")
+            return
+
         if rss_data_list:
             items = self.parse_rss_data(rss_data_list)  # 解析所有数据
             if items:
@@ -442,9 +485,19 @@ class DouBanRSSParser:
                     sleep_time = random.uniform(10, 15)
                     time.sleep(sleep_time)
             else:
-                logging.warning("豆瓣兴趣中没有找到项目")
+                # RSS 请求成功但解析不出任何兴趣项：豆瓣想看列表已清空，
+                # 同步清理本地订阅，避免旧数据复活。
+                logging.warning("豆瓣兴趣中没有找到项目，清空旧订阅数据")
+                self.clear_all_subscription_data()
         else:
-            logging.error("未能获取豆瓣兴趣数据")
+            # 配了 ID 但没拿到数据：多为用户取消订阅（豆瓣想看清空后 RSS 返回空列表），
+            # 也可能是网络故障/风控。这里按「服务器已响应但无兴趣项」处理，清空订阅，
+            # 避免残留数据复活造成无限下载循环。网络异常已在 fetch_rss_data 单独记录。
+            logging.warning(
+                f"未能获取豆瓣兴趣数据（已配置 {len(self.valid_user_ids)} 个用户 ID），"
+                "视为订阅已取消，清空旧订阅数据"
+            )
+            self.clear_all_subscription_data()
 
     def close_db(self):
         self.db_connection.close()

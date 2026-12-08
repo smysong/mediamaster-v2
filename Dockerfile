@@ -24,7 +24,9 @@ RUN apk add --no-cache \
     musl-locales-lang \
     gcc \
     musl-dev \
-    linux-headers
+    linux-headers \
+    nodejs \
+    npm
 
 # 设置时区为中国上海
 RUN cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \

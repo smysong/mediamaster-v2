@@ -72,12 +72,17 @@
 </div>
 
 <script>
-document.addEventListener('DOMContentLoaded', function() {
+function initSearchPage() {
     const query = new URLSearchParams(window.location.search).get('q');
     if (query) {
         performSearch(query);
     }
-});
+}
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initSearchPage);
+} else {
+    initSearchPage();
+}
 
 async function performSearch(query) {
     // 显示加载指示器

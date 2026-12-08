@@ -497,6 +497,28 @@ def system_processes():
         "processes": processes
     })
 
+def _reload_site_test_module():
+    """加载（或热重载）站点测试模块。
+
+    site_test 顶层会 `from site_http import ...`，而 site_http 是在容器启动
+    时被导入并长期缓存于 sys.modules 的。只 reload site_test 时，Python 会
+    继续从缓存的旧 site_http 模块对象上取属性，导致新增的探测函数取不到而
+    抛出 ImportError（表现为 /api/site_status 返回 500）。
+
+    因此这里按依赖顺序先刷新 site_http，再刷新 site_test。
+    """
+    import importlib
+    import sys
+
+    for module_name in ('site_http', 'site_test'):
+        if module_name in sys.modules:
+            module = importlib.reload(sys.modules[module_name])
+        else:
+            module = importlib.import_module(module_name)
+        sys.modules[module_name] = module
+    return sys.modules['site_test']
+
+
 @app.route('/api/site_status', methods=['GET'])
 @login_required
 def site_status():
@@ -509,16 +531,10 @@ def site_status():
         import os
         import json
         sys.path.append('/app')
-        
-        # 动态导入站点测试模块
-        if 'site_test' in sys.modules:
-            import importlib
-            importlib.reload(sys.modules['site_test'])
-            site_test_module = sys.modules['site_test']
-        else:
-            import site_test
-            site_test_module = site_test
-            
+
+        # 动态导入站点测试模块（连同其依赖 site_http 一并热重载）
+        site_test_module = _reload_site_test_module()
+
         # 创建站点测试实例并获取配置
         tester = site_test_module.SiteTester()
         sites = tester.load_sites_config()
@@ -583,16 +599,9 @@ def check_site_status():
         import os
         import json
         sys.path.append('/app')
-        
-        # 动态导入站点测试模块
-        if 'site_test' in sys.modules:
-            import importlib
-            importlib.reload(sys.modules['site_test'])
-            site_test_module = sys.modules['site_test']
-        else:
-            import site_test
-            site_test_module = site_test
-            
+
+        # 动态导入站点测试模块（连同其依赖 site_http 一并热重载）
+        site_test_module = _reload_site_test_module()
         # 运行站点测试
         tester = site_test_module.SiteTester()
         results = tester.run_tests()
@@ -1329,6 +1338,539 @@ def stop_realtime_log(service):
         logger.error(f"停止实时日志传输失败: {e}")
         return jsonify({"message": "停止实时日志传输失败"}), 500
 
+# ==================== 音乐搜索与下载 ====================
+# 搜索走各平台公开接口；播放/下载地址由洛雪音源脚本解析。
+
+def _load_music_config():
+    """读取音乐相关配置。"""
+    db = get_db()
+    config = {}
+    for key in (
+        "music_lx_source_url",
+        "music_lx_source_file",
+        "music_download_dir",
+        "music_naming_format",
+        "music_download_lyric",
+        "music_file_overwrite_option",
+        "music_qs_cookie",
+    ):
+        row = db.execute('SELECT VALUE FROM CONFIG WHERE OPTION = ?', (key,)).fetchone()
+        config[key] = row['VALUE'] if row and row['VALUE'] is not None else ""
+    return config
+
+
+def _music_searcher(config=None):
+    """构造音乐搜索器。"""
+    from music_search import MusicSearcher
+    return MusicSearcher(config if config is not None else _load_music_config())
+
+
+def _music_source_manager():
+    """构造洛雪音源管理器。"""
+    from music_source import MusicSource
+    return MusicSource(_load_music_config())
+
+
+# 音乐下载任务状态（下载改为后台执行，前端轮询进度）
+music_download_tasks = {}
+music_download_tasks_lock = threading.Lock()
+
+
+@app.route('/api/music/source/test', methods=['POST'])
+@login_required
+def api_music_source_test():
+    """导入并测试洛雪音源脚本。
+
+    支持两种方式二选一：
+      1. 填写脚本 URL；
+      2. 上传 .js 脚本文件，保存到配置目录后从本地加载。
+
+    成功后写入 CONFIG（URL 与文件互斥）并强制重载宿主，立即返回平台和音质。
+    """
+    try:
+        if request.files or request.form:
+            payload = request.form.to_dict()
+        else:
+            payload = request.get_json(silent=True) or {}
+
+        url = (payload.get("music_lx_source_url") or "").strip()
+        uploaded = request.files.get("file")
+        source_file = ""
+        source_kind = "url"
+
+        if uploaded and uploaded.filename:
+            filename = uploaded.filename.lower()
+            if not filename.endswith((".js", ".txt")):
+                return jsonify({'success': False, 'message': '请上传 .js 音源脚本文件'}), 400
+            content = uploaded.read()
+            if not content.strip():
+                return jsonify({'success': False, 'message': '上传的脚本文件为空'}), 400
+            if len(content) > 5 * 1024 * 1024:
+                return jsonify({'success': False, 'message': '脚本文件不能超过 5MB'}), 400
+
+            config_dir = os.path.dirname(DATABASE) or "/tmp"
+            os.makedirs(config_dir, exist_ok=True)
+            source_file = os.path.join(config_dir, "lx_source_upload.js")
+            with open(source_file, "wb") as handle:
+                handle.write(content)
+            url = ""
+            source_kind = "file"
+        elif not url:
+            return jsonify({'success': False, 'message': '请填写脚本 URL 或选择脚本文件'}), 400
+
+        config = {
+            "music_lx_source_url": url,
+            "music_lx_source_file": source_file,
+        }
+        db = get_db()
+        for option, value in config.items():
+            db.execute('UPDATE CONFIG SET VALUE = ? WHERE OPTION = ?', (value, option))
+        db.commit()
+        logger.info(f"洛雪音源已更新（来源: {source_kind}）")
+
+        from music_source import MusicSource
+        manager = MusicSource(config)
+        sources = manager.ensure_ready(force_reload=True) or {}
+        qualities = {
+            source: (meta or {}).get("qualitys") or []
+            for source, meta in sources.items()
+        }
+        return jsonify({
+            'success': True,
+            'sources': sorted(sources.keys()),
+            'qualities': qualities,
+            'source_kind': source_kind,
+            'source_file': source_file,
+            'message': f"音源已加载，支持 {len(sources)} 个平台",
+        })
+    except Exception as e:
+        logger.error(f"洛雪音源导入并测试失败: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/music')
+@login_required
+def music_page():
+    """音乐搜索与下载页面。"""
+    nickname = session.get('nickname')
+    avatar_url = session.get('avatar_url')
+    logger.info(f"用户 {nickname} 访问音乐页面")
+    return render_template('music.html', nickname=nickname, avatar_url=avatar_url, version=APP_VERSION)
+
+
+@app.route('/api/music/search', methods=['POST'])
+@login_required
+def api_music_search():
+    """按平台搜索歌曲/歌手/专辑/歌单。
+
+    type 传 'all'（默认）时执行综合搜索，一次返回四类结果，
+    前端再按分类标签切换展示。
+    """
+    try:
+        payload = request.get_json(silent=True) or {}
+        keyword = (payload.get('keyword') or '').strip()
+        source = (payload.get('source') or 'wy').strip()
+        search_type = (payload.get('type') or 'all').strip().lower()
+        limit = int(payload.get('limit') or 30)
+        if not keyword:
+            return jsonify({'success': False, 'message': '请输入关键词'}), 400
+        limit = max(1, min(limit, 100))
+
+        config = _load_music_config()
+        searcher = _music_searcher(config)
+        cookie = config.get('music_qs_cookie') or None
+        if search_type in ('all', 'comprehensive', 'mixed'):
+            items = searcher.search_all(source, keyword, limit=limit, cookie=cookie)
+        else:
+            items = searcher.search(
+                source, keyword, limit=limit, cookie=cookie, search_type=search_type
+            )
+
+        # 音质列表来自洛雪脚本声明的平台能力；脚本不可用时用兜底列表。
+        # 这里只做尽力增强，音源加载失败不应影响搜索本身。
+        manager = None
+        sources = {}
+        try:
+            manager = _music_source_manager()
+            sources = manager.ensure_ready() or {}
+        except Exception as exc:
+            logger.warning(f"读取洛雪音质声明失败，搜索结果使用默认音质列表: {exc}")
+
+        if manager is None:
+            from music_source import DEFAULT_QUALITY_OPTIONS, QUALITY_LABELS
+            fallback_values = DEFAULT_QUALITY_OPTIONS.get(source, ["128k", "320k", "flac"])
+            fallback_options = [
+                {"value": q, "label": QUALITY_LABELS.get(q, q.upper())}
+                for q in fallback_values
+            ]
+        else:
+            fallback_options = []
+
+        # 补上平台中文名与每条结果的可用音质
+        from music_search import PLATFORM_LABELS
+        for item in items:
+            item['source_name'] = PLATFORM_LABELS.get(item.get('source'), item.get('source', ''))
+            options = (
+                manager.quality_options(source, item, sources=sources)
+                if manager is not None else fallback_options
+            )
+            item['qualities'] = options
+            item['quality'] = (
+                '320k' if any(o.get('value') == '320k' for o in options)
+                else (options[0].get('value') if options else '320k')
+            )
+
+        return jsonify({'success': True, 'items': items, 'count': len(items)})
+    except Exception as e:
+        logger.error(f"音乐搜索失败: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/music/detail', methods=['POST'])
+@login_required
+def api_music_detail():
+    """取专辑 / 歌单 / 歌手详情（含其中的歌曲列表）。
+
+    body: {source, type: album|playlist|artist, id, name}
+    """
+    try:
+        payload = request.get_json(silent=True) or {}
+        source = (payload.get('source') or 'wy').strip()
+        detail_type = (payload.get('type') or 'album').strip().lower()
+        item_id = str(payload.get('id') or '').strip()
+        name = (payload.get('name') or '').strip()
+
+        if not source:
+            return jsonify({'success': False, 'message': '缺少平台参数'}), 400
+        if detail_type not in ('album', 'playlist', 'artist'):
+            return jsonify({'success': False, 'message': '不支持的详情类型'}), 400
+
+        searcher = _music_searcher(_load_music_config())
+        if detail_type == 'album':
+            songs = searcher.album_tracks(source, item_id, name)
+            result = {'type': 'album', 'name': name, 'songs': songs}
+        elif detail_type == 'playlist':
+            songs = searcher.playlist_tracks(source, item_id, name)
+            result = {'type': 'playlist', 'name': name, 'songs': songs}
+        else:
+            result = searcher.artist_detail(source, item_id, name)
+            result['type'] = 'artist'
+
+        songs = result.get('songs') or []
+        # 补齐音质选项，前端下拉直接使用
+        manager = None
+        sources = {}
+        try:
+            manager = _music_source_manager()
+            sources = manager.ensure_ready() or {}
+        except Exception as exc:
+            logger.warning(f"读取洛雪音质声明失败，详情使用默认音质列表: {exc}")
+
+        from music_source import DEFAULT_QUALITY_OPTIONS, QUALITY_LABELS
+        fallback_values = DEFAULT_QUALITY_OPTIONS.get(source, ["128k", "320k", "flac"])
+        fallback_options = [
+            {"value": q, "label": QUALITY_LABELS.get(q, q.upper())}
+            for q in fallback_values
+        ]
+        from music_search import PLATFORM_LABELS
+        for song in songs:
+            song['source_name'] = PLATFORM_LABELS.get(song.get('source'), song.get('source', ''))
+            options = (
+                manager.quality_options(source, song, sources=sources)
+                if manager is not None else fallback_options
+            )
+            song['qualities'] = options
+            song['quality'] = (
+                '320k' if any(o.get('value') == '320k' for o in options)
+                else (options[0].get('value') if options else '320k')
+            )
+
+        if detail_type == 'artist':
+            for album in result.get('albums') or []:
+                album.setdefault('qualities', fallback_options)
+                album.setdefault('quality', '320k')
+
+        return jsonify({'success': True, **result, 'count': len(songs)})
+    except Exception as e:
+        logger.error(f"获取音乐详情失败: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/music/url', methods=['POST'])
+@login_required
+def api_music_url():
+    """取音乐播放直链。"""
+    try:
+        payload = request.get_json(silent=True) or {}
+        source = (payload.get('source') or '').strip()
+        song = payload.get('song') or {}
+
+        if not source:
+            return jsonify({'success': False, 'message': '缺少平台参数'}), 400
+        if not song.get('id'):
+            return jsonify({'success': False, 'message': '缺少歌曲信息'}), 400
+
+        from music_source import PLAYBACK_QUALITY, QUALITY_BITRATES
+        manager = _music_source_manager()
+        # 播放统一使用 128K 标准音质，与下载的音质选择互不影响
+        quality = PLAYBACK_QUALITY
+        try:
+            url = manager.get_music_url(source, song, quality)
+        except Exception as first_exc:
+            # 该歌曲没有 128K 时，按码率就近选择一个可用音质（升级或降级）
+            base = QUALITY_BITRATES.get(quality, 128)
+            values = [
+                o.get('value') for o in manager.quality_options(source, song)
+                if o.get('value') and o.get('value') != quality
+            ]
+            values.sort(key=lambda q: (abs(QUALITY_BITRATES.get(q, 320) - base), q))
+            url = None
+            for candidate in values[:3]:
+                try:
+                    url = manager.get_music_url(source, song, candidate)
+                    break
+                except Exception:
+                    continue
+            if url is None:
+                raise first_exc
+        return jsonify({'success': True, 'url': url})
+    except Exception as e:
+        logger.error(f"获取音乐直链失败: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/music/lyric', methods=['POST'])
+@login_required
+def api_music_lyric():
+    """取单曲歌词（LRC 文本），供悬浮播放器展示。"""
+    try:
+        payload = request.get_json(silent=True) or {}
+        source = (payload.get('source') or '').strip()
+        song = payload.get('song') or {}
+        if not source:
+            return jsonify({'success': False, 'message': '缺少平台参数'}), 400
+        if not song.get('id'):
+            return jsonify({'success': False, 'message': '缺少歌曲信息'}), 400
+
+        searcher = _music_searcher(_load_music_config())
+        lyric = searcher.lyric(source, song)
+        return jsonify({'success': True, 'lyric': lyric or ''})
+    except Exception as e:
+        logger.error(f"获取歌词失败: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/music/download', methods=['POST'])
+@login_required
+def api_music_download():
+    """创建后台下载任务，立即返回 task_id 供前端轮询进度。"""
+    try:
+        payload = request.get_json(silent=True) or {}
+        source = (payload.get('source') or '').strip()
+        song = dict(payload.get('song') or {})
+        quality = (payload.get('quality') or '').strip()
+
+        if not source:
+            return jsonify({'success': False, 'message': '缺少平台参数'}), 400
+        if not song.get('id'):
+            return jsonify({'success': False, 'message': '缺少歌曲信息'}), 400
+
+        config = _load_music_config()
+        manager = _music_source_manager()
+        searcher = _music_searcher(config)
+        song.setdefault('source_name', source)
+
+        task_id = str(uuid.uuid4())
+        task = {
+            'id': task_id,
+            'status': 'pending',
+            'percent': 0,
+            'message': '等待开始',
+            'filename': None,
+            'audio': None,
+            'lyric': None,
+            'error': None,
+            'created_at': time.time(),
+        }
+        with music_download_tasks_lock:
+            now = time.time()
+            for old_id, old_task in list(music_download_tasks.items()):
+                if now - old_task.get('created_at', 0) > 3600:
+                    music_download_tasks.pop(old_id, None)
+            music_download_tasks[task_id] = task
+
+        def update(status, percent, message, **extra):
+            with music_download_tasks_lock:
+                task.update(status=status, percent=percent, message=message, **extra)
+
+        def worker():
+            try:
+                update('resolving', 5, '正在解析下载地址')
+                url = manager.get_music_url(source, song, quality)
+
+                update('fetching_lyric', 15, '正在获取歌词')
+                lyric_text = ""
+                try:
+                    lyric_text = searcher.lyric(source, song)
+                except Exception as exc:
+                    logger.warning(f"获取歌词失败（不影响音频下载）: {exc}")
+
+                update('downloading', 30, '正在下载 30%')
+
+                def progress(written, total):
+                    if total:
+                        percent = 30 + int(min(written / total, 1.0) * 60)
+                        update('downloading', percent, f'正在下载 {percent}%')
+                    else:
+                        update('downloading', 60, f'已下载 {written // 1024} KB')
+
+                from music_downloader import MusicDownloader
+                downloader = MusicDownloader(config)
+                result = downloader.download(
+                    song, url, lyric_text=lyric_text, quality=quality,
+                    progress_callback=progress,
+                )
+
+                update('saving', 95, '正在整理文件')
+                update('success', 100, '下载完成',
+                       filename=result.get('filename'),
+                       audio=result.get('audio'),
+                       lyric=result.get('lyric'),
+                       size=result.get('size'))
+            except Exception as exc:
+                logger.error(f"音乐下载失败: {exc}")
+                with music_download_tasks_lock:
+                    percent = task.get('percent', 0)
+                update('failed', percent, '下载失败', error=str(exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+        return jsonify({'success': True, 'task_id': task_id, 'message': '下载任务已创建'})
+    except Exception as e:
+        logger.error(f"创建音乐下载任务失败: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/music/batch_download', methods=['POST'])
+@login_required
+def api_music_batch_download():
+    """整单下载：按专辑/歌单名建文件夹，逐首下载到音乐下载目录下。
+
+    body: {source, songs: [...], quality, folder_name}
+    返回 task_id，前端用 download_status 轮询总体进度。
+    """
+    try:
+        payload = request.get_json(silent=True) or {}
+        source = (payload.get('source') or '').strip()
+        songs = list(payload.get('songs') or [])
+        quality = (payload.get('quality') or '').strip()
+        folder_name = (payload.get('folder_name') or '').strip()
+
+        if not source:
+            return jsonify({'success': False, 'message': '缺少平台参数'}), 400
+        if not songs:
+            return jsonify({'success': False, 'message': '没有可下载的歌曲'}), 400
+        if not folder_name:
+            return jsonify({'success': False, 'message': '缺少专辑/歌单名称'}), 400
+
+        config = _load_music_config()
+        manager = _music_source_manager()
+        searcher = _music_searcher(config)
+
+        task_id = str(uuid.uuid4())
+        task = {
+            'id': task_id,
+            'kind': 'batch',
+            'status': 'pending',
+            'percent': 0,
+            'message': '等待开始',
+            'total': len(songs),
+            'finished': 0,
+            'failed': 0,
+            'files': [],
+            'errors': [],
+            'folder': folder_name,
+            'created_at': time.time(),
+        }
+        with music_download_tasks_lock:
+            now = time.time()
+            for old_id, old_task in list(music_download_tasks.items()):
+                if now - old_task.get('created_at', 0) > 3600:
+                    music_download_tasks.pop(old_id, None)
+            music_download_tasks[task_id] = task
+
+        def update(status, percent, message, **extra):
+            with music_download_tasks_lock:
+                task.update(status=status, percent=percent, message=message, **extra)
+
+        def worker():
+            from music_downloader import MusicDownloader
+            downloader = MusicDownloader(config)
+            total = len(songs)
+            for index, raw_song in enumerate(songs):
+                song = dict(raw_song or {})
+                song.setdefault('source', source)
+                song.setdefault('source_name', source)
+                base = int(index / total * 100)
+                try:
+                    url = manager.get_music_url(source, song, quality)
+                    lyric_text = ""
+                    try:
+                        lyric_text = searcher.lyric(source, song)
+                    except Exception as exc:
+                        logger.warning(f"获取歌词失败（不影响音频下载）: {exc}")
+                    result = downloader.download(
+                        song, url, lyric_text=lyric_text, quality=quality,
+                        sub_dir=folder_name,
+                    )
+                    with music_download_tasks_lock:
+                        task['finished'] = task.get('finished', 0) + 1
+                        task['files'].append(result.get('filename'))
+                    percent = min(99, base + int((index + 1) / total * 100))
+                    update('downloading', percent,
+                           f'正在下载 {index + 1}/{total}（{result.get("filename")}）')
+                except Exception as exc:
+                    song_title = song.get('title') or '未知歌曲'
+                    logger.error(f"批量下载失败（{song_title}）: {exc}")
+                    with music_download_tasks_lock:
+                        task['finished'] = task.get('finished', 0) + 1
+                        task['failed'] = task.get('failed', 0) + 1
+                        task['errors'].append(f"{song_title}：{exc}")
+                    update('downloading', min(99, base + int((index + 1) / total * 100)),
+                           f'第 {index + 1}/{total} 首下载失败，继续下一首')
+            with music_download_tasks_lock:
+                failed = task.get('failed', 0)
+                finished = task.get('finished', 0)
+                files = list(task.get('files') or [])
+            if failed and not files:
+                update('failed', 100, '全部下载失败', error='；'.join(task.get('errors') or [])[:500])
+            else:
+                update('success', 100,
+                       f'下载完成，成功 {finished - failed} 首，失败 {failed} 首',
+                       finished=finished)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return jsonify({
+            'success': True,
+            'task_id': task_id,
+            'total': len(songs),
+            'message': f'批量下载任务已创建，共 {len(songs)} 首',
+        })
+    except Exception as e:
+        logger.error(f"创建音乐批量下载任务失败: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/music/download_status/<task_id>', methods=['GET'])
+@login_required
+def api_music_download_status(task_id):
+    """查询后台下载任务的进度与状态。"""
+    with music_download_tasks_lock:
+        task = dict(music_download_tasks.get(task_id) or {})
+    if not task:
+        return jsonify({'success': False, 'message': '下载任务不存在或已过期'}), 404
+    return jsonify({'success': True, **task})
+
+
 # 手动搜索和下载接口
 @app.route('/manual_search')
 @login_required
@@ -1947,6 +2489,15 @@ GROUP_MAPPING = {
         "jackett_verify_ssl": {"type": "switch", "label": "验证 SSL 证书（https，若反代证书异常可关闭）"},
         "jackett_timeout_seconds": {"type": "text", "label": "Jackett 超时秒数（read timeout，建议 60-120）"},
         "jackett_retries": {"type": "text", "label": "Jackett 重试次数（超时/错误时）"}
+    },
+    "音乐下载设置": {
+        "music_lx_source_url": {"type": "text", "label": "洛雪音源脚本地址"},
+        "music_lx_source_file": {"type": "text", "label": "洛雪音源脚本本地路径"},
+        "music_download_dir": {"type": "text", "label": "音乐保存目录"},
+        "music_naming_format": {"type": "text", "label": "音乐文件命名规则"},
+        "music_download_lyric": {"type": "switch", "label": "同时下载歌词文件"},
+        "music_file_overwrite_option": {"type": "select", "label": "同名文件处理", "options": {"skip": "跳过", "overwrite": "覆盖"}},
+        "music_qs_cookie": {"type": "text", "label": "汽水音乐 Cookie"}
     },
     "私有资源站点设置": {
         "bt_login_username": {"type": "text", "label": "站点登录用户名"},
@@ -3056,6 +3607,58 @@ def get_all_proxies_sorted(original_url):
     # 返回代理标识符和完整URL的映射
     return [(proxy, proxy_urls[proxy]) for proxy in sorted_proxies]
 
+def ensure_nodejs_runtime():
+    """确保容器内具备 Node.js 运行时（音乐音源脚本所需）。
+
+    旧的在线升级路径只做 git pull + pip install，旧镜像里没有 nodejs。
+    这里按系统包管理器补装：
+      - Alpine: apk add --no-cache nodejs npm
+      - Debian/Ubuntu: apt-get update && apt-get install -y nodejs npm
+
+    已有 node 时直接返回，避免每次升级都跑包管理器。
+    安装失败时抛出 RuntimeError，由调用方决定是否为非致命警告。
+    """
+    import shutil
+
+    if shutil.which('node') or shutil.which('nodejs'):
+        logger.info("Node.js 运行时已存在，跳过安装")
+        return True
+
+    logger.info("未检测到 Node.js 运行时，正在自动安装...")
+
+    cmds = []
+    if shutil.which('apk'):
+        cmds = [
+            ['apk', 'add', '--no-cache', 'nodejs', 'npm'],
+        ]
+    elif shutil.which('apt-get'):
+        cmds = [
+            ['apt-get', 'update'],
+            ['apt-get', 'install', '-y', 'nodejs', 'npm'],
+        ]
+    else:
+        raise RuntimeError("未识别的包管理器（apk / apt-get 均不可用）")
+
+    last_error = ""
+    for cmd in cmds:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=600
+        )
+        if result.returncode != 0:
+            last_error = result.stderr or result.stdout
+            logger.warning(f"命令执行失败 {' '.join(cmd)}: {last_error[:500]}")
+            break
+
+    if last_error:
+        raise RuntimeError(f"Node.js 安装失败: {last_error[:500]}")
+
+    if not (shutil.which('node') or shutil.which('nodejs')):
+        raise RuntimeError("Node.js 安装完成但仍无法找到可执行文件")
+
+    logger.info("Node.js 运行时安装成功")
+    return True
+
+
 @app.route('/perform_update', methods=['POST'])
 @login_required
 def perform_update():
@@ -3302,6 +3905,14 @@ def perform_update():
 
         logger.info(f"依赖安装成功: {install_result.stdout}")
 
+        # 步骤3.5: 确保 JS 运行时可用（音乐功能需要加载洛雪音源脚本）
+        # 使用在线升级的旧镜像可能不含 nodejs，这里按包管理器类型自动补装。
+        # 安装失败不阻断升级：老用户可能不用音乐功能，仅记录警告。
+        try:
+            ensure_nodejs_runtime()
+        except Exception as e:
+            logger.warning(f"nodejs 运行时检查/安装失败（不影响本次升级）: {e}")
+
         # 步骤4: 返回成功消息
         logger.info("执行更新已完成！")
         response = jsonify({
@@ -3346,42 +3957,61 @@ import urllib.parse
 DOCS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'docs')
 DOCS_SUBDIR = '使用帮助及常见问题'
 
+# 名称中的数字段：用于自然排序（1. 2. … 9. 10.）
+_DOCS_NUM_RE = re.compile(r'(\d+)')
+
+
+def _docs_sort_key(name):
+    """文档树自然排序键。
+
+    把名称中的数字段按数值比较，其余部分按字符串比较，
+    使「1. 2. … 9. 10.」这类编号目录/文件按数字顺序排列，
+    而不是纯字符串排序（那样 10 会排在 2 前面）。
+
+    数字段统一转成 int 后比较，避免 2 与 10 的位数差异导致误判。
+    """
+    parts = []
+    for chunk in _DOCS_NUM_RE.split(name):
+        if not chunk:
+            continue
+        if chunk.isdigit():
+            parts.append((0, int(chunk), ''))
+        else:
+            parts.append((1, 0, chunk.lower()))
+    return parts
+
 
 def _scan_docs_tree():
     """扫描 docs 目录结构，返回嵌套的目录树 JSON。"""
     def scan_dir(dir_path, rel_prefix=''):
         items = []
         try:
-            entries = sorted(os.listdir(dir_path))
+            entries = os.listdir(dir_path)
         except OSError:
             return items
-        # 先文件，后文件夹
-        subdirs = []
-        files = []
+        # 目录与文件按同一编号序列混合排序（如 7. → 8.目录 → 9. → 10.）
+        entries = [
+            name for name in entries
+            if os.path.isdir(os.path.join(dir_path, name))
+            or name.lower().endswith('.md')
+        ]
+        entries.sort(key=_docs_sort_key)
         for name in entries:
             full = os.path.join(dir_path, name)
+            child_rel = f"{rel_prefix}{name}" if rel_prefix else name
             if os.path.isdir(full):
-                subdirs.append(name)
-            elif name.lower().endswith('.md'):
-                files.append(name)
-        for name in files:
-            child_rel = f"{rel_prefix}{name}" if rel_prefix else name
-            title = name[:-3]  # 去掉 .md
-            items.append({
-                'type': 'file',
-                'name': title,
-                'path': child_rel,
-            })
-        for name in subdirs:
-            full = os.path.join(dir_path, name)
-            child_rel = f"{rel_prefix}{name}" if rel_prefix else name
-            children = scan_dir(full, f"{child_rel}/")
-            items.append({
-                'type': 'dir',
-                'name': name,
-                'path': child_rel,
-                'children': children
-            })
+                items.append({
+                    'type': 'dir',
+                    'name': name,
+                    'path': child_rel,
+                    'children': scan_dir(full, f"{child_rel}/"),
+                })
+            else:
+                items.append({
+                    'type': 'file',
+                    'name': name[:-3],  # 去掉 .md
+                    'path': child_rel,
+                })
         return items
 
     if not os.path.isdir(DOCS_DIR):

@@ -136,12 +136,12 @@
 
 <script>
     // 获取从后端传递的 tmdb_api_key
-    const tmdbApiKey = "{{ tmdb_api_key }}";
+    var tmdbApiKey = "{{ tmdb_api_key }}";
 
     // 显示加载动画
-    const loadingElement = document.getElementById('loading');
-    const apiErrorMessage = document.getElementById('api-error-message');
-    const mainContent = document.getElementById('main-content');
+    var loadingElement = document.getElementById('loading');
+    var apiErrorMessage = document.getElementById('api-error-message');
+    var mainContent = document.getElementById('main-content');
 
     function hideLoading() {
         loadingElement.style.display = 'none';

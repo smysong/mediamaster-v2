@@ -18,6 +18,7 @@ from urllib.parse import quote
 from captcha_handler import CaptchaHandler
 from pathlib import Path
 import shutil
+from site_http import SiteHttpClient, bt0_search
 
 # 配置日志
 os.makedirs("/tmp/log", exist_ok=True)
@@ -287,6 +288,242 @@ class MediaIndexer:
         )
         
         return basic_match or no_space_match
+
+    def _http_resource_title(self, candidate):
+        """将 API 条目中的附加信息补进资源标题，供现有解析逻辑使用"""
+        title = str(candidate.get("title", "")).strip()
+        source_item = candidate.get("source_item") or {}
+        extras = []
+        for key in ("episodes", "ejs", "zqxd"):
+            value = source_item.get(key)
+            if value:
+                value = str(value).strip()
+                if value and value not in title:
+                    extras.append(value)
+        if extras:
+            title = f"{title} {' '.join(extras)}".strip()
+        return title
+
+    def _search_movie_http(self, client, base_url, all_movie_info):
+        """通过 BT0 API 搜索电影并建立索引，全部处理成功返回 True"""
+        preferred_resolution = self.config.get('preferred_resolution', "未知分辨率")
+        fallback_resolution = self.config.get('fallback_resolution', "未知分辨率")
+        exclude_keywords_str = self.config.get("resources_exclude_keywords", "")
+        exclude_keywords = [kw.strip() for kw in exclude_keywords_str.split(',') if kw.strip()] if exclude_keywords_str else []
+        all_success = True
+
+        for item in all_movie_info:
+            logging.info(f"HTTP 搜索电影: {item['标题']} 年份: {item['年份']}")
+            try:
+                candidates = bt0_search(client, base_url, item['标题'], 'movie')
+            except Exception as e:
+                logging.warning(f"HTTP 搜索电影失败: {item['标题']}, 错误: {e}")
+                all_success = False
+                continue
+            if not candidates:
+                logging.info(f"HTTP 未返回电影候选结果: {item['标题']}")
+                all_success = False
+                continue
+
+            categorized_results = {
+                "首选分辨率": [],
+                "备选分辨率": [],
+                "其他分辨率": []
+            }
+            matched = False
+            expected_year = str(item['年份']).strip()
+            for candidate in candidates:
+                candidate_title = str(candidate.get("title", ""))
+                candidate_year = str(candidate.get("year", "")).strip()
+                if not (self.is_title_match(item['标题'], candidate_title) and expected_year == candidate_year):
+                    continue
+                matched = True
+
+                resource_title = self._http_resource_title(candidate)
+                resource_link = candidate.get("link", "")
+                logging.debug(f"HTTP 资源标题: {resource_title}, 链接: {resource_link}")
+
+                # 检查是否包含排除关键词
+                if any(keyword.strip() in resource_title for keyword in exclude_keywords):
+                    logging.debug(f"跳过包含排除关键词的资源: {resource_title}")
+                    continue
+
+                # 提取详细信息
+                details = self.extract_details_movie(resource_title)
+                resolution = details["resolution"]
+                logging.debug(f"解析出的分辨率: {resolution}, 详细信息: {details}")
+
+                result = {
+                    "title": resource_title,
+                    "link": resource_link,
+                    "resolution": resolution,
+                    "audio_tracks": details["audio_tracks"],
+                    "subtitles": details["subtitles"],
+                    "size": details.get("size", "未知大小")
+                }
+                # 分类资源
+                if resolution == preferred_resolution:
+                    categorized_results["首选分辨率"].append(result)
+                elif resolution == fallback_resolution:
+                    categorized_results["备选分辨率"].append(result)
+                else:
+                    categorized_results["其他分辨率"].append(result)
+
+            if not matched:
+                logging.info(f"HTTP 未找到匹配的电影: {item['标题']} ({item['年份']})")
+                all_success = False
+                continue
+            if not any(categorized_results.values()):
+                logging.info(f"HTTP 电影匹配成功但没有可用资源: {item['标题']} ({item['年份']})")
+                all_success = False
+                continue
+
+            logging.debug(f"分类结果: {categorized_results}")
+            self.save_results_to_json(
+                title=item['标题'],
+                year=item['年份'],
+                categorized_results=categorized_results
+            )
+
+        return all_success
+
+    def _search_tvshow_http(self, client, base_url, all_tv_info):
+        """通过 BT0 API 搜索电视节目并建立索引，全部处理成功返回 True"""
+        preferred_resolution = self.config.get('preferred_resolution', "未知分辨率")
+        fallback_resolution = self.config.get('fallback_resolution', "未知分辨率")
+        exclude_keywords_str = self.config.get("resources_exclude_keywords", "")
+        exclude_keywords = [kw.strip() for kw in exclude_keywords_str.split(',') if kw.strip()] if exclude_keywords_str else []
+        all_success = True
+
+        for item in all_tv_info:
+            logging.info(f"HTTP 搜索电视节目: {item['剧集']} 年份: {item['年份']} 季: {item['季']}")
+            try:
+                candidates = bt0_search(client, base_url, item['剧集'], 'tv')
+            except Exception as e:
+                logging.warning(f"HTTP 搜索电视节目失败: {item['剧集']}, 错误: {e}")
+                all_success = False
+                continue
+            if not candidates:
+                logging.info(f"HTTP 未返回电视节目候选结果: {item['剧集']}")
+                all_success = False
+                continue
+
+            categorized_results = {
+                "首选分辨率": {
+                    "单集": [],
+                    "集数范围": [],
+                    "全集": []
+                },
+                "备选分辨率": {
+                    "单集": [],
+                    "集数范围": [],
+                    "全集": []
+                },
+                "其他分辨率": {
+                    "单集": [],
+                    "集数范围": [],
+                    "全集": []
+                }
+            }
+            matched = False
+            expected_year = str(item['年份']).strip()
+            for candidate in candidates:
+                candidate_title = str(candidate.get("title", ""))
+                cleaned_candidate_title = self._clean_tv_title(candidate_title)
+                candidate_year = str(candidate.get("year", "")).strip()
+                if not (self.is_title_match(item['剧集'], cleaned_candidate_title) and expected_year == candidate_year):
+                    continue
+                matched = True
+
+                resource_title = self._http_resource_title(candidate)
+                resource_link = candidate.get("link", "")
+                logging.debug(f"HTTP 资源标题: {resource_title}, 链接: {resource_link}")
+
+                # 检查是否包含排除关键词
+                if any(keyword.strip() in resource_title for keyword in exclude_keywords):
+                    logging.debug(f"跳过包含排除关键词的资源: {resource_title}")
+                    continue
+
+                # 提取详细信息
+                details = self.extract_details_tvshow(resource_title)
+                resolution = details["resolution"]
+                episode_type = details["episode_type"]
+                logging.debug(f"解析出的分辨率: {resolution}, 类型: {episode_type}, 详细信息: {details}")
+
+                # 如果集数类型为未知，跳过该结果
+                if episode_type == "未知集数":
+                    logging.warning(f"跳过未知集数的资源: {resource_title}")
+                    continue
+
+                result = {
+                    "title": resource_title,
+                    "link": resource_link,
+                    "resolution": resolution,
+                    "start_episode": details["start_episode"],
+                    "end_episode": details["end_episode"],
+                    "size": details.get("size", "未知大小")
+                }
+                # 根据分辨率和类型分类
+                categorized_results["首选分辨率" if resolution == preferred_resolution
+                                    else "备选分辨率" if resolution == fallback_resolution
+                                    else "其他分辨率"][episode_type].append(result)
+
+            if not matched:
+                logging.info(f"HTTP 未找到匹配的电视节目: {item['剧集']} ({item['年份']})")
+                all_success = False
+                continue
+            if not any(any(group.values()) for group in categorized_results.values()):
+                logging.info(f"HTTP 电视节目匹配成功但没有可用资源: {item['剧集']} ({item['年份']})")
+                all_success = False
+                continue
+
+            logging.debug(f"分类结果: {categorized_results}")
+            self.save_results_to_json(
+                title=item['剧集'],
+                year=item['年份'],
+                categorized_results=categorized_results,
+                season=item['季']
+            )
+
+        return all_success
+
+    def http_index_movies(self, all_movie_info):
+        """纯 HTTP 索引电影快速路径；失败时抛出异常，由调用方回退 Selenium"""
+        base_url = self.config.get("bt0_base_url", "")
+        if not base_url:
+            raise ValueError("bt0_base_url 未配置，无法使用 HTTP 快速路径")
+        client = SiteHttpClient(self.config, 'bt0')
+        if not self._search_movie_http(client, base_url, all_movie_info):
+            raise ValueError("电影 HTTP 索引未完全命中")
+        logging.info("HTTP 快速路径电影索引完成")
+        return True
+
+    def http_index_tvshows(self, all_tv_info):
+        """纯 HTTP 索引电视节目快速路径；失败时抛出异常，由调用方回退 Selenium"""
+        base_url = self.config.get("bt0_base_url", "")
+        if not base_url:
+            raise ValueError("bt0_base_url 未配置，无法使用 HTTP 快速路径")
+        client = SiteHttpClient(self.config, 'bt0')
+        if not self._search_tvshow_http(client, base_url, all_tv_info):
+            raise ValueError("电视节目 HTTP 索引未完全命中")
+        logging.info("HTTP 快速路径电视节目索引完成")
+        return True
+
+    def try_http_index(self, bt0_base_url, all_movie_info, all_tv_info):
+        """尝试 HTTP/API 快速路径；返回 False 表示调用方应回退 Selenium"""
+        if not bt0_base_url:
+            logging.warning("未配置 bt0_base_url，跳过 HTTP 快速路径")
+            return False
+        try:
+            if all_movie_info:
+                self.http_index_movies(all_movie_info)
+            if all_tv_info:
+                self.http_index_tvshows(all_tv_info)
+            logging.info("HTTP 快速路径索引完成")
+            return True
+        except Exception as e:
+            logging.warning(f"HTTP 快速路径异常，回退 Selenium 索引: {e}")
+            return False
 
     def search_movie(self, search_url, all_movie_info):
         """搜索电影并保存索引"""
@@ -993,11 +1230,17 @@ class MediaIndexer:
             logging.info("数据库中没有有效订阅，无需执行后续操作")
             exit(0)  # 退出程序
 
+        # 获取基础 URL
+        bt0_base_url = self.config.get("bt0_base_url", "")
+
+        # 优先尝试 HTTP/API 快速路径，成功则无需启动浏览器
+        if self.try_http_index(bt0_base_url, all_movie_info, all_tv_info):
+            logging.info("HTTP 快速路径完成索引，跳过 WebDriver 初始化")
+            return
+
         # 初始化WebDriver
         self.setup_webdriver()
 
-        # 获取基础 URL
-        bt0_base_url = self.config.get("bt0_base_url", "")
         search_url = f"{bt0_base_url}/search?sb="
 
         # 检查滑动验证码
@@ -1042,22 +1285,16 @@ if __name__ == "__main__":
             logging.info("站点已被禁用，立即退出。")
             exit(0)
 
-        # 初始化 WebDriver
-        indexer.setup_webdriver()
-    
         # 获取基础 URL
         bt0_base_url = indexer.config.get("bt0_base_url", "")
-        search_url = f"{bt0_base_url}/search?sb="
-    
-        # 检查滑动验证码
-        indexer.site_captcha(bt0_base_url)
-    
-        # 执行手动搜索
+
+        # 准备手动搜索项
+        movie_info = []
+        tv_info = []
         if args.type == "movie":
             if args.title:
                 # 确保年份为字符串类型
                 movie_info = [{"标题": args.title, "年份": str(args.year)}]
-                indexer.search_movie(search_url, movie_info)
             else:
                 logging.error("手动搜索电影模式需要提供 --title 参数")
         elif args.type == "tv":
@@ -1069,15 +1306,32 @@ if __name__ == "__main__":
                     "季": str(args.season) if args.season else "",
                     "缺失集数": [ep.strip() for ep in args.episodes.split(",")] if args.episodes else []
                 }]
-                indexer.search_tvshow(search_url, tv_info)
             else:
                 logging.error("手动搜索电视节目模式需要提供 --title 参数")
         else:
             logging.error("手动搜索模式需要指定 --type 参数为 movie 或 tv")
-    
-        # 清理工作，关闭浏览器
-        indexer.driver.quit()
-        logging.info("WebDriver关闭完成")
+
+        # 优先尝试 HTTP/API 快速路径，成功则无需启动浏览器
+        if (movie_info or tv_info) and indexer.try_http_index(bt0_base_url, movie_info, tv_info):
+            logging.info("HTTP 快速路径完成索引，跳过 WebDriver 初始化")
+        else:
+            # 初始化 WebDriver
+            indexer.setup_webdriver()
+
+            search_url = f"{bt0_base_url}/search?sb="
+
+            # 检查滑动验证码
+            indexer.site_captcha(bt0_base_url)
+
+            # 执行手动搜索
+            if movie_info:
+                indexer.search_movie(search_url, movie_info)
+            elif tv_info:
+                indexer.search_tvshow(search_url, tv_info)
+
+            # 清理工作，关闭浏览器
+            indexer.driver.quit()
+            logging.info("WebDriver关闭完成")
     else:
         # 自动模式
         indexer.run()
