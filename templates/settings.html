@@ -855,7 +855,7 @@
                                         {% endif %}
 
                                         {% for key, field in music_cfg.items() %}
-                                        {% if key in ['music_download_dir', 'music_naming_format', 'music_qs_cookie'] %}
+                                        {% if key in ['music_download_dir', 'music_naming_format', 'music_artist_separator', 'music_qs_cookie'] %}
                                         <div class="mb-3 setting-item" id="form-group-{{ key }}">
                                             <label for="{{ key }}" class="form-label fw-medium">{{ field.label }}</label>
                                             <input type="hidden" name="{{ key }}_id" value="{{ field.id }}">
@@ -868,6 +868,12 @@
                                                 </button>
                                                 {% endif %}
                                             </div>
+                                            {% if key == 'music_artist_separator' %}
+                                            <div class="form-text">
+                                                <i class="bi bi-info-circle me-1"></i>文件名中多位歌手之间的分隔符，默认 <code>;</code>；
+                                                可填 <code>/</code>（会拆成子目录）、空格或其他自定义符号。
+                                            </div>
+                                            {% endif %}
                                             {% if key == 'music_naming_format' %}
                                             <div class="form-text">
                                                 <i class="bi bi-info-circle me-1"></i>支持花括号变量与 MusicTag @N 组合（如 @4@5. @2 - @1）。

@@ -10,3 +10,4 @@ transmission-rpc
 qbittorrent-api
 bencodepy
 guessit
+mutagen

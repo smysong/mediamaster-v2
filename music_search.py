@@ -25,6 +25,7 @@
 import json
 import logging
 import re
+from datetime import datetime
 from urllib.parse import quote, unquote
 
 import requests
@@ -281,7 +282,13 @@ class MusicSearcher:
             "cover": album.get("picUrl") or "",
             "source": source,
             "type": "song",
-            "extra": {"songmid": str(item.get("id") or "")},
+            "extra": {
+                "songmid": str(item.get("id") or ""),
+                "albumid": str(album.get("id") or ""),
+                "publishTime": str(album.get("publishTime") or ""),
+                "no": str(item.get("no") or ""),
+                "disc": str(item.get("disc") or ""),
+            },
         }
 
     def album_tracks(self, source, album_id="", album_name="", limit=100):
@@ -605,7 +612,14 @@ class MusicSearcher:
                 "cover": f"https://y.gtimg.cn/music/photo_new/T002R500x500M000{album_mid}.jpg",
                 "source": "tx",
                 "type": "song",
-                "extra": {"songmid": songmid, "strMediaMid": media_mid},
+                "extra": {
+                    "songmid": songmid,
+                    "strMediaMid": media_mid,
+                    "albummid": album_mid,
+                    "albumid": str(item.get("albumid") or ""),
+                    "cdIdx": str(item.get("cdIdx") or ""),
+                    "pubtime": str(item.get("pubtime") or ""),
+                },
             })
         return out[:limit]
 
@@ -668,7 +682,14 @@ class MusicSearcher:
                           if album_mid else ""),
                 "source": "tx",
                 "type": "song",
-                "extra": {"songmid": songmid, "strMediaMid": media_mid},
+                "extra": {
+                    "songmid": songmid,
+                    "strMediaMid": media_mid,
+                    "albummid": album_mid,
+                    "albumid": str(item.get("albumid") or ""),
+                    "cdIdx": str(item.get("cdIdx") or ""),
+                    "pubtime": str(item.get("pubtime") or ""),
+                },
             })
         return out[:limit]
 
@@ -717,7 +738,11 @@ class MusicSearcher:
             "cover": cover,
             "source": "kg",
             "type": "song",
-            "extra": {"hash": file_hash},
+            "extra": {
+                "hash": file_hash,
+                "albumid": str(item.get("album_id") or ""),
+                "album_audio_id": str(item.get("album_audio_id") or ""),
+            },
         }
 
     def _search_wy_typed(self, keyword, limit, search_type):
@@ -1029,7 +1054,11 @@ class MusicSearcher:
                 "duration": int(item.get("duration") or 0),
                 "cover": album.get("picUrl") or "",
                 "source": "wy",
-                "extra": {"songmid": str(item.get("id") or "")},
+                "extra": {
+                    "songmid": str(item.get("id") or ""),
+                    "albumid": str(album.get("id") or ""),
+                    "publishTime": str(album.get("publishTime") or ""),
+                },
             })
         # 搜索接口的 album 只有 picId、没有 picUrl（实测整页无封面），批量详情补齐
         missing = [s["id"] for s in out if not s["cover"]]
@@ -1094,6 +1123,10 @@ class MusicSearcher:
                 "extra": {
                     "songmid": songmid,
                     "strMediaMid": media_mid,
+                    "albummid": album_mid,
+                    "albumid": str(item.get("albumid") or ""),
+                    "cdIdx": str(item.get("cdIdx") or ""),
+                    "pubtime": str(item.get("pubtime") or ""),
                 },
             })
         return out
@@ -1118,12 +1151,17 @@ class MusicSearcher:
             out.append({
                 "id": file_hash,
                 "title": _clean(item.get("songname")),
-                "artist": _clean(item.get("singername")),
+                # 酷狗用 、 分隔多位歌手，统一成 "/" 便于按分隔符拆分
+                "artist": _clean(item.get("singername")).replace("、", "/"),
                 "album": _clean(item.get("album_name") or item.get("albumname")),
                 "duration": int(item.get("duration") or 0) * 1000,
                 "cover": cover,
                 "source": "kg",
-                "extra": {"hash": file_hash},
+                "extra": {
+                    "hash": file_hash,
+                    "albumid": str(item.get("album_id") or ""),
+                    "album_audio_id": str(item.get("album_audio_id") or ""),
+                },
             })
         return out
 
@@ -1156,12 +1194,19 @@ class MusicSearcher:
             out.append({
                 "id": rid,
                 "title": _clean(item.get("SONGNAME")),
-                "artist": _clean(item.get("ARTIST")),
+                # 酷我用 & 分隔多位歌手（如 "卢冠廷\&莫文蔚"），统一成 "/" 便于按分隔符拆分
+                "artist": _clean(item.get("ARTIST")).replace("&", "/"),
                 "album": _clean(item.get("ALBUM")),
                 "duration": int(item.get("DURATION") or 0) * 1000,
                 "cover": cover,
                 "source": "kw",
-                "extra": {"musicrid": music_rid},
+                "extra": {
+                    "musicrid": music_rid,
+                    "albumid": str(item.get("ALBUMID") or ""),
+                    "albumartist": _clean(
+                        (item.get("AARTIST") or item.get("ARTIST") or "").replace("###", "/")
+                    ),
+                },
             })
         return out
 
@@ -1195,7 +1240,11 @@ class MusicSearcher:
                 "duration": int(item.get("duration") or 0) * 1000,
                 "cover": cover,
                 "source": "mg",
-                "extra": {"songId": song_id, "copyrightId": item.get("copyrightId") or ""},
+                "extra": {
+                    "songId": song_id,
+                    "copyrightId": item.get("copyrightId") or "",
+                    "albumId": str(item.get("albumId") or ""),
+                },
             })
         return out
 
@@ -1502,3 +1551,285 @@ class MusicSearcher:
                 f"{(start_ms % 1000) // 10:02d}]{text}"
             )
         return "\n".join(out)
+
+    # ------------------------------------------------------------------
+    # 标签元数据（年份 / 音轨 / 专辑艺术家 / 流派 …）
+    # ------------------------------------------------------------------
+    def song_meta(self, source, song):
+        """补齐歌曲的标签元数据，用于写入音频内嵌标签。
+
+        各平台可获取的字段不同，取不到的一律留空：
+
+            wy —— 年份(专辑发行时间)、音轨号、碟片号、专辑艺术家、流派
+            tx —— 年份(专辑发行日期)、音轨号、碟片号、专辑艺术家、流派
+            kg —— 年份(专辑发行时间)、专辑艺术家、专辑曲目序号
+            kw —— 年份、音轨号、专辑艺术家（需 csrf，失败留空）
+            mg —— 年份(专辑发行日期)、专辑艺术家
+            qs —— 年份、音轨号、专辑艺术家
+
+        Returns:
+            {"year": str, "track": str, "disc": str, "albumartist": str, "genre": str}
+        """
+        song = song or {}
+        meta = {"year": "", "track": "", "disc": "", "albumartist": "", "genre": ""}
+        handler = {
+            "wy": self._meta_wy,
+            "tx": self._meta_tx,
+            "kg": self._meta_kg,
+            "kw": self._meta_kw,
+            "mg": self._meta_mg,
+            "qs": self._meta_qs,
+        }.get(source)
+        if not handler:
+            return meta
+        try:
+            found = handler(song) or {}
+        except Exception as exc:
+            logging.warning(f"平台 {source} 标签元数据获取失败: {exc}")
+            return meta
+        for key in meta:
+            value = found.get(key)
+            if value:
+                meta[key] = str(value).strip()
+        return meta
+
+    @staticmethod
+    def _year_from_timestamp(value):
+        """毫秒/秒时间戳 → 年份字符串。"""
+        try:
+            stamp = int(value)
+        except (TypeError, ValueError):
+            return ""
+        if stamp <= 0:
+            return ""
+        if stamp > 10_000_000_000:  # 毫秒
+            stamp //= 1000
+        try:
+            return str(datetime.fromtimestamp(stamp).year)
+        except (OverflowError, OSError, ValueError):
+            return ""
+
+    @staticmethod
+    def _year_from_date(value):
+        """'1995-05-01' / '1995/05/01' / '1995' → 年份字符串。"""
+        text = str(value or "").strip()
+        if not text:
+            return ""
+        match = re.search(r"(\d{4})", text)
+        return match.group(1) if match else ""
+
+    def _meta_wy(self, song):
+        """网易云：song/detail 返回 no(音轨)、disc(碟片)、album.publishTime(年份)、artists(专辑艺术家)。"""
+        extra = song.get("extra") or {}
+        song_id = song.get("id") or extra.get("songmid")
+        meta = {}
+        # 详情接口已返回音轨/碟片时可直接用，无需再请求
+        if extra.get("no"):
+            meta["track"] = str(extra["no"])
+        if extra.get("disc"):
+            meta["disc"] = str(extra["disc"])
+        if extra.get("publishTime"):
+            year = self._year_from_timestamp(extra["publishTime"])
+            if year:
+                meta["year"] = year
+        if not song_id:
+            return meta
+        try:
+            payload = self._get_json(
+                "https://music.163.com/api/song/detail",
+                referer="https://music.163.com/",
+                params={"ids": "[" + str(song_id) + "]"},
+            )
+        except MusicSearchError:
+            return meta
+        songs = payload.get("songs") or []
+        if not songs:
+            return meta
+        item = songs[0]
+        album = item.get("album") or {}
+        if not meta.get("track") and item.get("no"):
+            meta["track"] = str(item["no"])
+        if not meta.get("disc") and item.get("disc"):
+            meta["disc"] = str(item["disc"])
+        year = self._year_from_timestamp(album.get("publishTime") or item.get("publishTime"))
+        if year:
+            meta["year"] = year
+        album_artists = album.get("artists") or []
+        if album_artists:
+            names = [_clean(a.get("name")) for a in album_artists if isinstance(a, dict)]
+            names = [n for n in names if n]
+            if names:
+                meta["albumartist"] = "/".join(names)
+        return meta
+
+    def _meta_tx(self, song):
+        """QQ 音乐：专辑详情返回 aDate(发行日期)、genre(流派)、singername(专辑艺术家)，曲目按 cdIdx 取音轨号。"""
+        extra = song.get("extra") or {}
+        album_mid = extra.get("albummid") or ""
+        if not album_mid:
+            return {}
+        payload = self._get_json(
+            "https://c.y.qq.com/v8/fcg-bin/fcg_v8_album_info_cp.fcg",
+            referer="https://y.qq.com/",
+            params={"albummid": album_mid, "format": "json"},
+        )
+        data = payload.get("data") or {}
+        meta = {}
+        year = self._year_from_date(data.get("aDate"))
+        if year:
+            meta["year"] = year
+        if data.get("genre"):
+            meta["genre"] = _clean(data["genre"])
+        if data.get("singername"):
+            meta["albumartist"] = _clean(data["singername"])
+        songmid = extra.get("songmid") or song.get("id")
+        for item in data.get("list") or []:
+            if not isinstance(item, dict):
+                continue
+            if songmid and item.get("songmid") != songmid:
+                continue
+            # 搜索接口的 cdIdx 为音轨号，专辑详情里对应的是 belongCD
+            if not meta.get("track"):
+                if item.get("belongCD") not in (None, 0):
+                    meta["track"] = str(item["belongCD"])
+                elif item.get("cdIdx") not in (None, 0):
+                    meta["track"] = str(item["cdIdx"])
+            if item.get("cdIdx") not in (None, 0):
+                meta["disc"] = str(item["cdIdx"])
+            break
+        # 搜索接口本身带 cdIdx（音轨号），优先采用
+        if not meta.get("track") and extra.get("cdIdx") not in (None, "", "0"):
+            meta["track"] = str(extra["cdIdx"])
+        return meta
+
+    def _meta_kg(self, song):
+        """酷狗：专辑信息返回 publishtime(发行时间)、singername(专辑艺术家)，曲目按 album_audio_id 匹配序号。"""
+        extra = song.get("extra") or {}
+        file_hash = extra.get("hash") or song.get("id") or ""
+        if not file_hash:
+            return {}
+        payload = self._get_json(
+            "http://mobilecdn.kugou.com/api/v3/song/info",
+            referer="https://www.kugou.com/",
+            params={"hash": file_hash, "format": "json"},
+        )
+        data = payload.get("data") or {}
+        meta = {}
+        if data.get("choricsinger"):
+            meta["albumartist"] = _clean(data["choricsinger"]).replace("、", "/")
+        albums = data.get("album") or []
+        album_id = extra.get("albumid") or ""
+        for entry in albums:
+            if isinstance(entry, dict) and entry.get("album_id"):
+                album_id = str(entry["album_id"])
+                break
+        if not album_id:
+            return meta
+        try:
+            album = self._get_json(
+                "http://mobilecdn.kugou.com/api/v3/album/info",
+                referer="https://www.kugou.com/",
+                params={"albumid": album_id, "format": "json"},
+            ).get("data") or {}
+        except MusicSearchError:
+            album = {}
+        year = self._year_from_date(album.get("publishtime"))
+        if year:
+            meta["year"] = year
+        if album.get("singername") and not meta.get("albumartist"):
+            meta["albumartist"] = _clean(album["singername"]).replace("、", "/")
+        # 曲目序号：接口不返回 index，按 album_audio_id 在专辑曲目列表中的位置推断
+        try:
+            tracks = self._get_json(
+                "http://mobilecdn.kugou.com/api/v3/album/song",
+                referer="https://www.kugou.com/",
+                params={"albumid": album_id, "page": 1, "pagesize": 300,
+                        "format": "json", "showtype": 1},
+            )
+        except MusicSearchError:
+            tracks = {}
+        rows = (tracks.get("data") or {}).get("info") or []
+        target_audio_id = extra.get("album_audio_id") or ""
+        if not target_audio_id:
+            for entry in albums:
+                if isinstance(entry, dict) and entry.get("album_audio_id"):
+                    target_audio_id = str(entry["album_audio_id"])
+                    break
+        for index, row in enumerate(rows, 1):
+            if not isinstance(row, dict):
+                continue
+            if row.get("hash") == file_hash or (
+                target_audio_id and str(row.get("album_audio_id")) == target_audio_id
+            ):
+                meta["track"] = str(index)
+                break
+        return meta
+
+    def _meta_kw(self, song):
+        """酷我：搜索接口不返回年份/音轨，专辑详情接口需 csrf 且当前被风控拦截，故只取歌手信息。"""
+        extra = song.get("extra") or {}
+        meta = {}
+        album_artist = extra.get("albumartist") or ""
+        if album_artist:
+            meta["albumartist"] = album_artist
+        return meta
+
+    def _meta_mg(self, song):
+        """咪咕：专辑详情返回 publishDate(发行日期)、singer(专辑艺术家)。"""
+        extra = song.get("extra") or {}
+        album_id = extra.get("albumId") or ""
+        if not album_id:
+            return {}
+        try:
+            payload = self._get_json(
+                "https://app.u.nf.migu.cn/pc/resource/album/albumInfo",
+                referer="https://music.migu.cn/",
+                params={"albumId": album_id},
+            )
+        except MusicSearchError:
+            return {}
+        data = payload.get("data") or {}
+        meta = {}
+        year = self._year_from_date(data.get("publishDate") or data.get("publishTime"))
+        if year:
+            meta["year"] = year
+        if data.get("singer"):
+            meta["albumartist"] = _clean(data["singer"])
+        if data.get("albumClass"):
+            meta["genre"] = _clean(data["albumClass"])
+        return meta
+
+    def _meta_qs(self, song):
+        """汽水：track_v2 返回专辑信息（发行时间、专辑艺术家、曲目序号）。"""
+        extra = song.get("extra") or {}
+        track_id = extra.get("track_id") or song.get("id")
+        if not track_id:
+            return {}
+        cookie = (self.config.get("music_qs_cookie") or "").strip()
+        try:
+            resp = self._get(
+                f"{QS_TRACK}?track_id={quote(str(track_id))}&media_type=track"
+                "&aid=386088&device_platform=web&channel=pc_web",
+                referer="https://www.qishui.com/",
+                headers={"Cookie": cookie} if cookie else None,
+            )
+            payload = resp.json()
+        except Exception as exc:
+            logging.warning(f"汽水标签元数据获取失败: {exc}")
+            return {}
+        data = payload.get("data") or {}
+        album = data.get("album") or {}
+        meta = {}
+        year = self._year_from_timestamp(album.get("publish_time") or album.get("publishTime"))
+        if year:
+            meta["year"] = year
+        album_artist = album.get("artist") or album.get("singers") or ""
+        if isinstance(album_artist, list):
+            album_artist = "/".join(
+                a.get("name", "") for a in album_artist if isinstance(a, dict)
+            )
+        if album_artist:
+            meta["albumartist"] = _clean(album_artist)
+        if data.get("track_no") or data.get("trackNo"):
+            meta["track"] = str(data.get("track_no") or data.get("trackNo"))
+        return meta

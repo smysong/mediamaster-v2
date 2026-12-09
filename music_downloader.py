@@ -1,6 +1,12 @@
 """音乐下载与重命名。
 
-流程：洛雪音源取直链 → 流式下载音频 → 拉取歌词 → 按命名规则重命名落盘。
+流程：洛雪音源取直链 → 流式下载音频 → 拉取歌词 → 按命名规则重命名落盘 → 写入内嵌标签。
+
+内嵌标签使用 mutagen（未安装时自动跳过，不影响下载）：
+    mp3/wav —— ID3v2（TIT2/TPE1/TALB/APIC 封面/USLT 歌词）
+    flac    —— Vorbis Comment + PICTURE 块
+    m4a/aac —— MP4 原子（©nam/©ART/©alb/covr/©lyr）
+    ogg     —— Vorbis Comment + metadata_block_picture
 
 命名规则使用独立的简单模板（music_naming_format），支持变量：
     {title}   曲名
@@ -44,6 +50,22 @@ EXT_CONTENT_TYPE = {
 
 # 文件名中的非法字符
 INVALID_CHARS = re.compile(r'[\\/:*?"<>|\r\n\t]')
+
+# 封面图片最大体积（超出则不内嵌，避免撑爆文件）
+MAX_COVER_BYTES = 5 * 1024 * 1024
+
+# 多位歌手分隔符在文件名中的占位符：
+# 分隔符若为 "/" 会被当成目录层级，这里先用私有区字符占位，落盘时再拆成子目录
+ARTIST_PATH_MARK = "\ue000"
+
+
+def guess_image_mime(data):
+    """按文件头判断封面图片格式。"""
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:3] == b"BM":
+        return "image/bmp"
+    return "image/jpeg"
 
 
 class MusicDownloadError(RuntimeError):
@@ -287,6 +309,46 @@ class MusicDownloader:
         """同名文件处理：skip / overwrite / rename。"""
         return (self.config.get("music_file_overwrite_option") or "skip").strip().lower()
 
+    @property
+    def artist_separator(self):
+        """多位歌手在文件名中的分隔符，默认 ";"。
+
+        用户可在设置中改为 "/"（拆成子目录）、空格或其他自定义符号。
+        """
+        value = self.config.get("music_artist_separator")
+        if value is None or value == "":
+            return ";"
+        return value
+
+    @staticmethod
+    def split_artists(artist):
+        """把平台返回的歌手串拆成列表。
+
+        各平台搜索结果用 "/" 拼接多位歌手（如 "卢冠廷/莫文蔚"）。
+        """
+        parts = []
+        for name in str(artist or "").split("/"):
+            name = name.strip()
+            if name and name not in parts:
+                parts.append(name)
+        return parts
+
+    def _artist_display(self, artist):
+        """按配置的分隔符拼接歌手，供内嵌标签使用。"""
+        names = self.split_artists(artist)
+        if not names:
+            return ""
+        return self.artist_separator.join(names)
+
+    def _artist_path_display(self, artist):
+        """文件名用的歌手串；分隔符为 "/" 时用占位符保留，落盘时拆成子目录。"""
+        names = self.split_artists(artist)
+        if not names:
+            return ""
+        if self.artist_separator == "/":
+            return ARTIST_PATH_MARK.join(names)
+        return self.artist_separator.join(names)
+
     # ------------------------------------------------------------------
     # 下载
     # ------------------------------------------------------------------
@@ -304,6 +366,188 @@ class MusicDownloader:
             if not os.path.exists(path):
                 return path
             index += 1
+
+    # ------------------------------------------------------------------
+    # 内嵌标签（歌曲信息 / 封面 / 歌词）
+    # ------------------------------------------------------------------
+    def _fetch_cover(self, cover_url):
+        """下载封面图片字节，失败返回空。"""
+        if not cover_url:
+            return b""
+        try:
+            resp = self.session.get(cover_url, timeout=(10, 20))
+            if resp.status_code == 200 and 0 < len(resp.content) <= MAX_COVER_BYTES:
+                return resp.content
+        except (requests.RequestException, OSError) as exc:
+            logging.warning(f"获取封面失败: {exc}")
+        return b""
+
+    def embed_metadata(self, audio_path, info, cover_bytes=b"", lyric_text=""):
+        """把曲名/歌手/专辑/封面/歌词写入音频内嵌标签。
+
+        任何失败都只记日志，不影响已下载完成的文件。
+        """
+        ext = os.path.splitext(audio_path)[1].lower()
+        try:
+            if ext == ".mp3":
+                self._embed_id3(audio_path, info, cover_bytes, lyric_text, kind="mp3")
+            elif ext == ".wav":
+                self._embed_id3(audio_path, info, cover_bytes, lyric_text, kind="wav")
+            elif ext == ".flac":
+                self._embed_flac(audio_path, info, cover_bytes, lyric_text)
+            elif ext in (".m4a", ".aac", ".alac"):
+                self._embed_mp4(audio_path, info, cover_bytes, lyric_text)
+            elif ext == ".ogg":
+                self._embed_ogg(audio_path, info, cover_bytes, lyric_text)
+            else:
+                logging.info(f"格式 {ext} 暂不支持写入内嵌标签: {audio_path}")
+                return False
+            logging.info(f"已写入内嵌标签: {audio_path}")
+            return True
+        except ImportError as exc:
+            # 只有 mutagen 整体缺失才算环境问题，格式内模块缺失要能看到具体原因
+            logging.warning(f"内嵌标签依赖缺失，跳过写入: {exc}")
+        except Exception as exc:
+            logging.warning(f"写入内嵌标签失败（不影响已下载文件）: {exc}")
+        return False
+
+    @staticmethod
+    def _tag_values(info):
+        """整理要写入的文本标签。"""
+        info = info or {}
+        return {
+            "title": (info.get("title") or "").strip(),
+            "artist": (info.get("artist") or "").strip(),
+            "album": (info.get("album") or "").strip(),
+            "albumartist": (info.get("albumartist") or info.get("artist") or "").strip(),
+            "genre": (info.get("genre") or "").strip(),
+            "year": (info.get("year") or "").strip(),
+            "track": (info.get("track") or "").strip(),
+            "disc": (info.get("disc") or "").strip(),
+        }
+
+    def _embed_id3(self, audio_path, info, cover_bytes, lyric_text, kind="mp3"):
+        """MP3 / WAV 写 ID3v2 标签。"""
+        from mutagen.id3 import (
+            ID3, ID3NoHeaderError, TIT2, TPE1, TALB, TPE2, TCON, TYER, TRCK, TPOS,
+            APIC, USLT,
+        )
+        try:
+            tags = ID3(audio_path)
+        except ID3NoHeaderError:
+            tags = ID3()
+        values = self._tag_values(info)
+        if values["title"]:
+            tags.add(TIT2(encoding=3, text=values["title"]))
+        if values["artist"]:
+            tags.add(TPE1(encoding=3, text=values["artist"]))
+        if values["album"]:
+            tags.add(TALB(encoding=3, text=values["album"]))
+        if values["albumartist"]:
+            tags.add(TPE2(encoding=3, text=values["albumartist"]))
+        if values["genre"]:
+            tags.add(TCON(encoding=3, text=values["genre"]))
+        if values["year"]:
+            tags.add(TYER(encoding=3, text=values["year"]))
+        if values["track"]:
+            tags.add(TRCK(encoding=3, text=values["track"]))
+        if values["disc"]:
+            tags.add(TPOS(encoding=3, text=values["disc"]))
+        if cover_bytes:
+            tags.add(APIC(encoding=3, mime=guess_image_mime(cover_bytes),
+                          type=3, desc="封面", data=cover_bytes))
+        if lyric_text:
+            tags.add(USLT(encoding=3, lang="und", desc="", text=lyric_text))
+        if kind == "wav":
+            from mutagen.wave import WAVE
+            audio = WAVE(audio_path)
+            audio.tags = tags
+            audio.save()
+        else:
+            tags.save(audio_path)
+
+    def _embed_flac(self, audio_path, info, cover_bytes, lyric_text):
+        """FLAC 写 Vorbis Comment + PICTURE 块。"""
+        from mutagen.flac import FLAC, Picture
+        audio = FLAC(audio_path)
+        if audio.tags is None:
+            audio.add_tags()
+        values = self._tag_values(info)
+        mapping = {"title": values["title"], "artist": values["artist"],
+                   "album": values["album"], "albumartist": values["albumartist"],
+                   "genre": values["genre"], "date": values["year"],
+                   "tracknumber": values["track"], "discnumber": values["disc"]}
+        for key, value in mapping.items():
+            if value:
+                audio[key] = value
+        if cover_bytes:
+            picture = Picture()
+            picture.data = cover_bytes
+            picture.mime = guess_image_mime(cover_bytes)
+            picture.type = 3
+            picture.desc = "封面"
+            audio.clear_pictures()
+            audio.add_picture(picture)
+        if lyric_text:
+            audio["lyrics"] = lyric_text
+        audio.save()
+
+    def _embed_mp4(self, audio_path, info, cover_bytes, lyric_text):
+        """M4A / AAC 写 MP4 原子标签。"""
+        from mutagen.mp4 import MP4, MP4Cover
+        audio = MP4(audio_path)
+        if audio.tags is None:
+            audio.add_tags()
+        values = self._tag_values(info)
+        mapping = {
+            "\xa9nam": values["title"],
+            "\xa9ART": values["artist"],
+            "\xa9alb": values["album"],
+            "aART": values["albumartist"],
+            "\xa9gen": values["genre"],
+            "\xa9day": values["year"],
+            "\xa9lyr": lyric_text,
+        }
+        for key, value in mapping.items():
+            if value:
+                audio[key] = [value]
+        if values["track"]:
+            audio["trkn"] = [(int(values["track"]), 0)]
+        if values["disc"]:
+            audio["disk"] = [(int(values["disc"]), 0)]
+        if cover_bytes:
+            mime = guess_image_mime(cover_bytes)
+            image_format = MP4Cover.FORMAT_PNG if mime == "image/png" else MP4Cover.FORMAT_JPEG
+            audio["covr"] = [MP4Cover(cover_bytes, imageformat=image_format)]
+        audio.save()
+
+    def _embed_ogg(self, audio_path, info, cover_bytes, lyric_text):
+        """OGG 写 Vorbis Comment（封面走 metadata_block_picture）。"""
+        import base64
+        from mutagen.oggvorbis import OggVorbis
+        audio = OggVorbis(audio_path)
+        if audio.tags is None:
+            audio.add_tags()
+        values = self._tag_values(info)
+        mapping = {"title": values["title"], "artist": values["artist"],
+                   "album": values["album"], "albumartist": values["albumartist"],
+                   "genre": values["genre"], "date": values["year"],
+                   "tracknumber": values["track"], "discnumber": values["disc"]}
+        for key, value in mapping.items():
+            if value:
+                audio[key] = value
+        if cover_bytes:
+            from mutagen.flac import Picture
+            picture = Picture()
+            picture.data = cover_bytes
+            picture.mime = guess_image_mime(cover_bytes)
+            picture.type = 3
+            audio["metadata_block_picture"] = [
+                base64.b64encode(picture.write()).decode("ascii")
+            ]
+        if lyric_text:
+            audio["lyrics"] = lyric_text
+        audio.save()
 
     def download(self, song, music_url, lyric_text="", quality="", progress_callback=None,
                  sub_dir=""):
@@ -343,16 +587,37 @@ class MusicDownloader:
 
         extension = guess_extension(music_url, resp.headers.get("Content-Type", ""))
 
+        artist_names = self.split_artists(song.get("artist"))
+        separator = self.artist_separator
         info = {
             "title": song.get("title"),
-            "artist": song.get("artist"),
+            "artist": separator.join(artist_names) if artist_names else "",
             "album": song.get("album"),
+            "year": song.get("year") or "",
+            "track": song.get("track") or "",
+            "disc": song.get("disc") or "",
+            "albumartist": song.get("albumartist") or "",
+            "genre": song.get("genre") or "",
             "quality": quality,
             "source": song.get("source"),
             "source_name": song.get("source_name") or song.get("source"),
             "ext": extension.lstrip("."),
         }
-        base_name = apply_music_naming_format(self.naming_template, info)
+
+        # 分隔符为 "/" 时，多位歌手作为目录层级，文件名不再重复歌手
+        naming_info = dict(info)
+        if separator == "/" and artist_names:
+            directory = os.path.join(
+                directory, *[sanitize_filename(name) for name in artist_names]
+            )
+            naming_info["artist"] = ""
+            naming_info["albumartist"] = ""
+            try:
+                os.makedirs(directory, exist_ok=True)
+            except OSError as exc:
+                raise MusicDownloadError(f"创建音乐目录失败: {exc}") from exc
+
+        base_name = apply_music_naming_format(self.naming_template, naming_info)
         target = self._unique_path(directory, base_name, extension)
 
         # 先写临时文件，成功后再改名，避免半截文件占用最终名字
@@ -393,6 +658,9 @@ class MusicDownloader:
             raise MusicDownloadError(f"重命名音频文件失败: {exc}") from exc
 
         logging.info(f"音乐已保存: {target} ({written} 字节)")
+
+        # 写入内嵌标签（歌曲信息/封面/歌词），失败不影响已下载文件
+        self.embed_metadata(target, info, self._fetch_cover(song.get("cover") or ""), lyric_text)
 
         lyric_path = None
         if self.download_lyric and lyric_text:

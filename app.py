@@ -1350,6 +1350,7 @@ def _load_music_config():
         "music_lx_source_file",
         "music_download_dir",
         "music_naming_format",
+        "music_artist_separator",
         "music_download_lyric",
         "music_file_overwrite_option",
         "music_qs_cookie",
@@ -1715,8 +1716,16 @@ def api_music_download():
                 except Exception as exc:
                     logger.warning(f"获取歌词失败（不影响音频下载）: {exc}")
 
-                update('downloading', 30, '正在下载 30%')
+                # 补齐年份/音轨等标签元数据（失败不影响下载）
+                try:
+                    meta = searcher.song_meta(source, song)
+                    for key, value in (meta or {}).items():
+                        if value and not song.get(key):
+                            song[key] = value
+                except Exception as exc:
+                    logger.warning(f"获取标签元数据失败（不影响音频下载）: {exc}")
 
+                update('downloading', 30, '正在下载 30%')
                 def progress(written, total):
                     if total:
                         percent = 30 + int(min(written / total, 1.0) * 60)
@@ -1818,6 +1827,14 @@ def api_music_batch_download():
                         lyric_text = searcher.lyric(source, song)
                     except Exception as exc:
                         logger.warning(f"获取歌词失败（不影响音频下载）: {exc}")
+                    # 补齐年份/音轨等标签元数据（失败不影响下载）
+                    try:
+                        meta = searcher.song_meta(source, song)
+                        for key, value in (meta or {}).items():
+                            if value and not song.get(key):
+                                song[key] = value
+                    except Exception as exc:
+                        logger.warning(f"获取标签元数据失败（不影响音频下载）: {exc}")
                     result = downloader.download(
                         song, url, lyric_text=lyric_text, quality=quality,
                         sub_dir=folder_name,
@@ -2495,6 +2512,7 @@ GROUP_MAPPING = {
         "music_lx_source_file": {"type": "text", "label": "洛雪音源脚本本地路径"},
         "music_download_dir": {"type": "text", "label": "音乐保存目录"},
         "music_naming_format": {"type": "text", "label": "音乐文件命名规则"},
+        "music_artist_separator": {"type": "text", "label": "多位歌手分隔符"},
         "music_download_lyric": {"type": "switch", "label": "同时下载歌词文件"},
         "music_file_overwrite_option": {"type": "select", "label": "同名文件处理", "options": {"skip": "跳过", "overwrite": "覆盖"}},
         "music_qs_cookie": {"type": "text", "label": "汽水音乐 Cookie"}
