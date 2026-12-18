@@ -1,0 +1,890 @@
+{% extends "base.html" %}
+{% block title %}音乐管理{% endblock %}
+{% block content %}
+
+<style>
+    /* 工具条内按钮与下拉框高度统一，且保证 select 文字完整显示 */
+    .mm-toolbar .btn,
+    .mm-toolbar .form-select { height: 32px; line-height: 1.4; padding-top: .25rem; padding-bottom: .25rem; }
+    .mm-toolbar .form-select { width: auto; min-width: 92px; padding-right: 1.75rem; }
+    /* 进度条固定高度，防止被 flex 拉伸遮挡弹窗 */
+    .mm-progress { display: block !important; position: relative !important; flex: none !important; width: 100% !important; min-height: 6px !important; max-height: 6px !important; height: 6px !important; overflow: hidden !important; }
+    .mm-progress .progress-bar { display: block !important; height: 100% !important; line-height: 6px !important; min-height: 0 !important; max-height: 6px !important; }
+    /* 行内替换进度条：仅在结果条目内显示，不脱离文档流 */
+    .mm-replace-progress { display: none; max-width: 100%; }
+    .mm-replace-progress .mm-progress { margin: 0; }
+    /* 歌曲列表：标题加粗，单元格不换行，手机端精简列 */
+    .mm-song-table .mm-song-title { font-weight: 600; }
+    .mm-song-table td, .mm-song-table th { white-space: nowrap; }
+    .mm-song-table td.text-truncate, .mm-song-table .text-truncate { max-width: 240px; }
+    @media (max-width: 768px) {
+        .mm-song-table .mm-col-cover { display: none; }
+        .mm-song-table .mm-col-quality { display: none; }
+        .mm-song-table .mm-col-actions { width: auto; }
+        .mm-song-table .mm-col-actions .btn { padding: .25rem .4rem; font-size: .8rem; }
+        .mm-song-table .mm-col-actions .btn i { margin: 0; }
+        .mm-song-table td.text-truncate, .mm-song-table .text-truncate { max-width: 150px; }
+        /* 手机端隐藏按钮文字，只留图标 */
+        .mm-song-table .mm-col-actions .mm-btn-text { display: none; }
+        /* 筛选区：关键词独占一行，按钮换行排列，避免文字被裁切 */
+        .mm-filter-row .mm-filter-inputs { flex-wrap: wrap; width: 100%; }
+        .mm-filter-row .mm-filter-inputs #mm-keyword { width: 100% !important; flex: 1 1 100%; }
+    }
+</style>
+
+<div class="content-wrapper">
+    <div class="row fade-in">
+        <!-- 本地歌曲 -->
+        <div class="col-12">
+            <div class="card mb-4">
+                <div class="card-header">本地歌曲</div>
+                <div class="card-body">
+                    <!-- 歌曲目录（只读，配置在系统设置中） -->
+                    <div class="mb-3">
+                        <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+                            <span class="text-muted small"><i class="bi bi-folder2-open me-1"></i>歌曲目录：</span>
+                            <span id="mm-dir-list" class="d-flex flex-wrap gap-2"></span>
+                            <a href="/settings" class="text-decoration-none small"><i class="bi bi-gear"></i> 在系统设置中修改</a>
+                        </div>
+                    </div>
+
+                    <!-- 筛选与操作 -->
+                    <div class="mb-3 d-flex justify-content-between align-items-center flex-wrap gap-2 mm-filter-row">
+                        <div class="d-flex gap-2 align-items-center mm-filter-inputs">
+                            <input type="text" class="form-control form-control-sm" id="mm-keyword"
+                                   placeholder="曲名 / 歌手 / 专辑 / 文件名" style="width: 280px;">
+                            <button type="button" class="btn btn-sm btn-outline-primary" id="mm-filter-btn" style="white-space: nowrap !important;">
+                                <i class="bi bi-search"></i> 筛选
+                            </button>
+                            <button type="button" class="btn btn-sm btn-outline-secondary" id="mm-scan-songs" style="white-space: nowrap !important;">
+                                <i class="bi bi-arrow-clockwise"></i> 重新扫描
+                            </button>
+                        </div>
+                        <div class="d-flex gap-2 align-items-center mm-toolbar">
+                            <button type="button" class="btn btn-sm btn-outline-primary text-nowrap" id="mm-batch-rename">
+                                <i class="bi bi-pencil-square"></i> 批量重命名
+                            </button>
+                            <select class="form-select form-select-sm" id="mm-page-size">
+                                <option value="20">20 条/页</option>
+                                <option value="50">50 条/页</option>
+                                <option value="100">100 条/页</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="form-text mb-2" id="mm-song-count">尚未扫描</div>
+
+                    <div class="table-responsive">
+                        <table class="table align-middle mm-song-table">
+                            <thead>
+                                <tr>
+                                    <th class="mm-col-check"><input type="checkbox" class="form-check-input" id="mm-select-all"></th>
+                                    <th class="mm-col-cover">封面</th>
+                                    <th>曲名 / 歌手</th>
+                                    <th class="mm-col-quality" style="width: 76px;">音质</th>
+                                    <th class="mm-col-actions" style="width: 170px;">操作</th>
+                                </tr>
+                            </thead>
+                            <tbody id="mm-song-body"></tbody>
+                        </table>
+                    </div>
+                    <div class="d-flex justify-content-between align-items-center mt-3" id="mm-pagination" style="display: none;">
+                        <button type="button" class="btn btn-sm btn-outline-secondary" id="mm-prev-page">
+                            <i class="bi bi-chevron-left"></i> 上一页
+                        </button>
+                        <span class="text-muted small" id="mm-page-info"></span>
+                        <button type="button" class="btn btn-sm btn-outline-secondary" id="mm-next-page">
+                            下一页 <i class="bi bi-chevron-right"></i>
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 歌曲详情 / 编辑模态框 -->
+<div class="modal fade" id="mm-song-modal" tabindex="-1">
+    <div class="modal-dialog modal-xl modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-music-note-beamed"></i> <span id="mm-modal-title">歌曲详情</span></h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <ul class="nav nav-tabs mb-3" role="tablist">
+                    <li class="nav-item" role="presentation">
+                        <button class="nav-link active" data-bs-toggle="tab" data-bs-target="#mm-tab-tags" type="button">标签与封面</button>
+                    </li>
+                    <li class="nav-item" role="presentation">
+                        <button class="nav-link" data-bs-toggle="tab" data-bs-target="#mm-tab-lyric" type="button">歌词管理</button>
+                    </li>
+                    <li class="nav-item" role="presentation">
+                        <button class="nav-link" data-bs-toggle="tab" data-bs-target="#mm-tab-replace" type="button">搜索替换</button>
+                    </li>
+                </ul>
+                <div class="tab-content">
+                    <!-- 标签与封面 -->
+                    <div class="tab-pane fade show active" id="mm-tab-tags">
+                        <!-- 在线搜索（标签/封面共用） -->
+                        <div class="d-flex flex-wrap gap-2 align-items-center mb-3">
+                            <button type="button" class="btn btn-sm btn-outline-primary" id="mm-tag-search-btn">
+                                <i class="bi bi-cloud-download"></i> 在线搜索标签
+                            </button>
+                            <span class="text-muted small">从平台搜索候选，选择后自动填入标签字段</span>
+                        </div>
+                        <div class="row g-3">
+                            <div class="col-md-3 text-center">
+                                <img id="mm-cover-preview" alt="封面" style="width: 180px; height: 180px; object-fit: cover; border-radius: 8px; background: #e9ecef;">
+                                <div class="mt-2">
+                                    <input type="file" class="form-control form-control-sm" id="mm-cover-file" accept="image/*">
+                                    <button type="button" class="btn btn-sm btn-outline-secondary mt-2 w-100" id="mm-cover-save">
+                                        <i class="bi bi-image"></i> 写入本地图片
+                                    </button>
+                                    <button type="button" class="btn btn-sm btn-outline-primary mt-1 w-100" id="mm-cover-search-btn">
+                                        <i class="bi bi-cloud-download"></i> 在线搜索封面
+                                    </button>
+                                </div>
+                            </div>
+                            <div class="col-md-9">
+                                <div class="row g-2">
+                                    <div class="col-md-6"><label class="form-label small">曲名</label><input class="form-control form-control-sm" id="mm-tag-title"></div>
+                                    <div class="col-md-6"><label class="form-label small">歌手</label><input class="form-control form-control-sm" id="mm-tag-artist"></div>
+                                    <div class="col-md-6"><label class="form-label small">专辑</label><input class="form-control form-control-sm" id="mm-tag-album"></div>
+                                    <div class="col-md-6"><label class="form-label small">专辑歌手</label><input class="form-control form-control-sm" id="mm-tag-albumartist"></div>
+                                    <div class="col-md-3"><label class="form-label small">年份</label><input class="form-control form-control-sm" id="mm-tag-year"></div>
+                                    <div class="col-md-3"><label class="form-label small">流派</label><input class="form-control form-control-sm" id="mm-tag-genre"></div>
+                                    <div class="col-md-3"><label class="form-label small">音轨</label><input class="form-control form-control-sm" id="mm-tag-track"></div>
+                                    <div class="col-md-3"><label class="form-label small">碟号</label><input class="form-control form-control-sm" id="mm-tag-disc"></div>
+                                    <div class="col-12"><label class="form-label small">备注</label><input class="form-control form-control-sm" id="mm-tag-comment"></div>
+                                </div>
+                                <div class="mt-3 d-flex gap-2 align-items-center flex-wrap">
+                                    <button type="button" class="btn btn-sm btn-success" id="mm-tags-save">
+                                        <i class="bi bi-check-lg"></i> 保存标签
+                                    </button>
+                                    <button type="button" class="btn btn-sm btn-outline-secondary" id="mm-local-play">
+                                        <i class="bi bi-play-circle"></i> 试听本地
+                                    </button>
+                                    <span class="text-muted small" id="mm-file-info"></span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 歌词管理 -->
+                    <div class="tab-pane fade" id="mm-tab-lyric">
+                        <div class="d-flex flex-wrap gap-2 align-items-center mb-3">
+                            <button type="button" class="btn btn-sm btn-outline-primary" id="mm-lyric-search-btn">
+                                <i class="bi bi-cloud-download"></i> 在线搜索歌词
+                            </button>
+                            <span class="text-muted small" id="mm-lyric-source">从平台搜索候选，选择后自动填入歌词</span>
+                        </div>
+                        <div class="row g-2 mb-3">
+                            <div class="col-md-4">
+                                <label class="form-label small">保存到</label>
+                                <select class="form-select form-select-sm" id="mm-lyric-target">
+                                    <option value="external">外置 .lrc 文件</option>
+                                    <option value="embedded">内嵌标签（USLT）</option>
+                                </select>
+                            </div>
+                            <div class="col-md-4">
+                                <label class="form-label small">时间轴偏移（毫秒，正数=歌词延后）</label>
+                                <input type="number" class="form-control form-control-sm" id="mm-lyric-offset" value="0" step="100">
+                            </div>
+                            <div class="col-md-4 d-flex align-items-end gap-2">
+                                <button type="button" class="btn btn-sm btn-outline-warning" id="mm-lyric-shift">
+                                    <i class="bi bi-clock-history"></i> 调整并写回
+                                </button>
+                            </div>
+                        </div>
+                        <textarea class="form-control font-monospace" id="mm-lyric-text" rows="14" placeholder="歌词内容（LRC 格式）..."></textarea>
+                        <div class="mt-2 d-flex gap-2">
+                            <button type="button" class="btn btn-sm btn-success" id="mm-lyric-save">
+                                <i class="bi bi-save"></i> 保存歌词
+                            </button>
+                            <button type="button" class="btn btn-sm btn-outline-secondary" id="mm-lyric-preview">
+                                <i class="bi bi-play-fill"></i> 用播放器试听歌词
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- 搜索替换 -->
+                    <div class="tab-pane fade" id="mm-tab-replace">
+                        <p class="text-muted small">搜索同一首歌曲的其它版本，试听确认后下载；下载成功后替换本地文件。替换保留原文件名（仅扩展名可不同），并删除旧音频与歌词。</p>
+                        <div class="input-group mb-3" style="max-width: 620px;">
+                            <input type="text" class="form-control form-control-sm" id="mm-replace-keyword" placeholder="替换关键词，默认用当前曲名 + 歌手">
+                            <select class="form-select form-select-sm" id="mm-replace-platform" style="width: auto;">
+                                <option value="wy">网易云</option>
+                                <option value="tx">QQ音乐</option>
+                                <option value="kg">酷狗</option>
+                                <option value="kw">酷我</option>
+                                <option value="mg">咪咕</option>
+                            </select>
+                            <button type="button" class="btn btn-sm btn-outline-primary" id="mm-replace-search">
+                                <i class="bi bi-search"></i> 搜索
+                            </button>
+                        </div>
+                        <p class="text-muted small mb-2">每条结果可选择该歌曲支持的音质进行下载替换。</p>
+                        <div id="mm-replace-results"></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 批量重命名模态框 -->
+<div class="modal fade" id="mm-batch-modal" tabindex="-1">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-pencil-square"></i> 批量重命名</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <p class="small text-muted" id="mm-batch-count"></p>
+                <label class="form-label small">命名模板（支持 {title} {artist} {album} {track} @1 @2 等）</label>
+                <input type="text" class="form-control" id="mm-batch-template" value="{artist} - {title}">
+                <div class="form-text">外置歌词文件名会同步修改，音频标签内容不变。</div>
+                <div class="mt-3" id="mm-batch-progress" style="display: none;">
+                    <div class="progress mm-progress" style="height: 6px; max-height: 6px; overflow: hidden;"><div class="progress-bar" id="mm-batch-bar" style="width: 0%;"></div></div>
+                    <div class="small text-muted mt-1" id="mm-batch-status"></div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="btn btn-primary" id="mm-batch-confirm">开始重命名</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 在线搜索候选弹窗（标签/封面/歌词共用） -->
+<div class="modal fade" id="mm-search-modal" tabindex="-1">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="mm-search-modal-title"><i class="bi bi-cloud-download"></i> 在线搜索</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div class="input-group mb-3">
+                    <input type="text" class="form-control form-control-sm" id="mm-search-keyword" placeholder="曲名或歌手">
+                    <select class="form-select form-select-sm" id="mm-search-platform" style="width: auto;">
+                        <option value="wy">网易云</option>
+                        <option value="tx">QQ音乐</option>
+                        <option value="kg">酷狗</option>
+                        <option value="kw">酷我</option>
+                        <option value="mg">咪咕</option>
+                    </select>
+                    <button type="button" class="btn btn-sm btn-outline-primary" id="mm-search-go">
+                        <i class="bi bi-search"></i> 搜索
+                    </button>
+                </div>
+                <div id="mm-search-results" class="small">
+                    <div class="text-center text-muted py-4">输入关键词后点击搜索</div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+(function () {
+    const $ = window.jQuery;
+    const state = {
+        songs: [],
+        page: 1,
+        pageSize: 20,
+        current: null,
+        dirs: [],
+        selected: new Set(),
+        audio: null
+    };
+
+    function notify(text, type) {
+        if (text && typeof showToast === 'function') showToast(text, type || 'info');
+    }
+
+    function fmtBitrate(bps) {
+        if (!bps) return '—';
+        return Math.round(bps / 1000) + 'k';
+    }
+
+    function fmtDuration(ms) {
+        if (!ms) return '--:--';
+        const t = Math.floor(ms / 1000);
+        return String(Math.floor(t / 60)).padStart(2, '0') + ':' + String(t % 60).padStart(2, '0');
+    }
+
+    function escapeHtml(str) {
+        return String(str == null ? '' : str).replace(/[&<>"']/g, function (c) {
+            return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c];
+        });
+    }
+
+    // ---------------- 目录（只读，配置在系统设置中） ----------------
+    function loadDirs() {
+        $.get('/api/music/lib/dirs', function (res) {
+            if (!res || !res.success) return;
+            state.dirs = res.dirs || [];
+            renderDirs();
+        });
+    }
+
+    function renderDirs() {
+        const box = $('#mm-dir-list');
+        box.empty();
+        if (!state.dirs.length) {
+            box.append('<span class="text-muted small">尚未配置。请到「系统设置 → 媒体库目录 → 歌曲目录」添加。</span>');
+            return;
+        }
+        state.dirs.forEach(function (dir) {
+            box.append($('<span class="badge bg-light text-dark border">')
+                .append($('<i class="bi bi-folder me-1"></i>'), $('<span>').text(dir)));
+        });
+    }
+
+    // ---------------- 歌曲列表 ----------------
+    // keepCurrent=true 时刷新列表但保留当前编辑歌曲（用新数据替换），
+    // 避免保存后 state.current 被清空导致弹窗内按钮全部失效
+    function loadSongs(keyword, keepCurrent) {
+        $('#mm-song-count').text('正在扫描...');
+        const oldPath = keepCurrent && state.current ? state.current.path : null;
+        $.get('/api/music/lib/songs', {keyword: keyword || '', limit: 5000}, function (res) {
+            if (!res || !res.success) {
+                $('#mm-song-count').text('扫描失败：' + ((res && res.message) || ''));
+                return;
+            }
+            state.songs = res.songs || [];
+            state.page = 1;
+            state.selected.clear();
+            if (oldPath) {
+                const refreshed = state.songs.find(function (s) { return s.path === oldPath; });
+                if (refreshed) state.current = refreshed;
+            } else {
+                state.current = null;
+            }
+            $('#mm-song-count').text('共 ' + state.songs.length + ' 首歌曲，来自 ' + state.dirs.length + ' 个目录');
+            renderSongs();
+        });
+    }
+
+    function renderSongs() {
+        const body = $('#mm-song-body').empty();
+        const size = state.pageSize;
+        const total = Math.max(1, Math.ceil(state.songs.length / size));
+        if (state.page > total) state.page = total;
+        const items = state.songs.slice((state.page - 1) * size, state.page * size);
+
+        if (!items.length) {
+            body.append('<tr><td colspan="5" class="text-center text-muted py-5">没有歌曲，请先添加歌曲目录</td></tr>');
+            $('#mm-pagination').hide();
+            return;
+        }
+
+        items.forEach(function (song) {
+            const idx = state.songs.indexOf(song);
+            const coverUrl = song.has_cover
+                ? '/api/music/lib/cover_image?path=' + encodeURIComponent(song.path)
+                : '';
+            const cover = coverUrl
+                ? '<img src="' + coverUrl + '" alt="封面" style="width:40px;height:40px;object-fit:cover;border-radius:4px;" onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'flex\';">' +
+                  '<div class="bg-light text-muted d-none align-items-center justify-content-center" style="width:40px;height:40px;border-radius:4px;"><i class="bi bi-image"></i></div>'
+                : '<div class="bg-light text-muted d-flex align-items-center justify-content-center" style="width:40px;height:40px;border-radius:4px;"><i class="bi bi-image"></i></div>';
+            const tr = $('<tr>').attr('data-index', idx);
+            const chk = $('<input type="checkbox" class="form-check-input mm-row-check">').attr('data-index', idx);
+            chk.prop('checked', state.selected.has(idx));
+            tr.append($('<td class="mm-col-check">').append(chk));
+            tr.append($('<td class="mm-col-cover">').html(cover));
+            // 副行只显示歌手，不再重复专辑（专辑在详情弹窗中查看）
+            tr.append($('<td>').append(
+                $('<div class="mm-song-title text-truncate">').text(song.title || song.filename),
+                $('<div class="small text-muted text-truncate">').text(song.artist || '未知歌手')
+            ));
+            tr.append($('<td class="small mm-col-quality">').text(fmtBitrate(song.bitrate)));
+
+            const actions = $('<td class="mm-col-actions">');
+            const editBtn = $('<button type="button" class="btn btn-sm btn-outline-primary me-1" title="管理">')
+                .html('<i class="bi bi-pencil"></i><span class="mm-btn-text"> 管理</span>');
+            const playBtn = $('<button type="button" class="btn btn-sm btn-outline-success" title="试听">')
+                .html('<i class="bi bi-play-fill"></i><span class="mm-btn-text"> 试听</span>');
+            editBtn.on('click', function () { openSong(idx); });
+            playBtn.on('click', function () { playLocalSong(song); });
+            actions.append(editBtn, playBtn);
+            tr.append(actions);
+            body.append(tr);
+        });
+
+        $('#mm-page-info').text('第 ' + state.page + ' / ' + total + ' 页');
+        $('#mm-prev-page').prop('disabled', state.page <= 1);
+        $('#mm-next-page').prop('disabled', state.page >= total);
+        $('#mm-pagination').show();
+    }
+
+    $('#mm-select-all').on('change', function () {
+        const checked = $(this).prop('checked');
+        const size = state.pageSize;
+        const start = (state.page - 1) * size;
+        state.songs.slice(start, start + size).forEach(function (_, i) {
+            const idx = start + i;
+            if (checked) state.selected.add(idx); else state.selected.delete(idx);
+        });
+        renderSongs();
+    });
+
+    $('#mm-song-body').on('change', '.mm-row-check', function () {
+        const idx = Number($(this).attr('data-index'));
+        if ($(this).prop('checked')) state.selected.add(idx); else state.selected.delete(idx);
+    });
+
+    $('#mm-prev-page').on('click', function () {
+        if (state.page > 1) { state.page -= 1; renderSongs(); }
+    });
+    $('#mm-next-page').on('click', function () {
+        const total = Math.max(1, Math.ceil(state.songs.length / state.pageSize));
+        if (state.page < total) { state.page += 1; renderSongs(); }
+    });
+    $('#mm-page-size').on('change', function () {
+        state.pageSize = Number($(this).val()); state.page = 1; renderSongs();
+    });
+    $('#mm-scan-songs').on('click', function () { loadSongs($('#mm-keyword').val()); });
+    $('#mm-filter-btn').on('click', function () { loadSongs($('#mm-keyword').val()); });
+    $('#mm-keyword').on('keydown', function (e) {
+        if (e.key === 'Enter') loadSongs($('#mm-keyword').val());
+    });
+
+    // ---------------- 本地试听（统一用悬浮播放器） ----------------
+    function playLocalSong(song) {
+        if (!window.MusicPlayer || !MusicPlayer.isReady) {
+            notify('播放器未就绪', 'warning'); return;
+        }
+        const playSong = {
+            id: 'local:' + song.path,
+            title: song.title || song.filename,
+            artist: song.artist || '',
+            album: song.album || '',
+            cover: song.has_cover
+                ? '/api/music/lib/cover_image?path=' + encodeURIComponent(song.path) : '',
+            source: 'local',
+            url: '/api/music/local_play?path=' + encodeURIComponent(song.path),
+            lyric_text: song.external_lyric || song.embedded_lyric || ''
+        };
+        MusicPlayer.play(playSong, 'local');
+    }
+
+    // ---------------- 歌曲详情 ----------------
+    function openSong(idx) {
+        const song = state.songs[idx];
+        if (!song) return;
+        state.current = song;
+        $('#mm-modal-title').text(song.title || song.filename);
+
+        ['title', 'artist', 'album', 'albumartist', 'year', 'genre', 'track', 'disc', 'comment'].forEach(function (k) {
+            $('#mm-tag-' + k).val(song[k] || '');
+        });
+        $('#mm-file-info').text(
+            song.filename + ' · ' + fmtDuration(song.duration) + ' · ' + fmtBitrate(song.bitrate) +
+            ' · ' + song.format.toUpperCase()
+        );
+        if (song.has_cover) {
+            $('#mm-cover-preview').attr('src', '/api/music/lib/cover_image?path=' +
+                encodeURIComponent(song.path));
+        } else {
+            $('#mm-cover-preview').removeAttr('src');
+        }
+        $('#mm-lyric-text').val(song.external_lyric || song.embedded_lyric || '');
+        const lyricLabel = song.lyric_source === 'both' ? '内嵌+外置'
+            : song.lyric_source === 'external' ? '外置歌词'
+            : song.lyric_source === 'embedded' ? '内嵌歌词' : '无歌词';
+        $('#mm-lyric-source').text('当前：' + lyricLabel);
+        $('#mm-replace-keyword').val((song.title || '') + ' ' + (song.artist || ''));
+        $('#mm-replace-results').empty();
+        new bootstrap.Modal(document.getElementById('mm-song-modal')).show();
+    }
+
+    // 在线搜索候选（标签/封面共用）
+    // ---------------- 在线搜索候选弹窗（标签/封面/歌词共用） ----------------
+    let searchMode = 'tag';
+    let searchModal = null;
+
+    function openSearchModal(mode) {
+        if (!state.current) return;
+        searchMode = mode;
+        const titles = { tag: '在线搜索标签', cover: '在线搜索封面', lyric: '在线搜索歌词' };
+        $('#mm-search-modal-title').html('<i class="bi bi-cloud-download"></i> ' + titles[mode]);
+        $('#mm-search-keyword').val((state.current.title || '') + ' ' + (state.current.artist || ''));
+        $('#mm-search-results').html('<div class="text-center text-muted py-4">点击「搜索」获取候选结果</div>');
+        if (!searchModal) searchModal = new bootstrap.Modal(document.getElementById('mm-search-modal'));
+        searchModal.show();
+    }
+
+    function doOnlineSearch() {
+        const keyword = $('#mm-search-keyword').val().trim();
+        if (!keyword) { notify('请输入关键词', 'warning'); return; }
+        const btn = $('#mm-search-go').prop('disabled', true)
+            .html('<span class="spinner-border spinner-border-sm"></span>');
+        const withLyric = searchMode === 'lyric';
+        $.ajax({
+            url: '/api/music/lib/online_search', method: 'POST', contentType: 'application/json',
+            data: JSON.stringify({
+                keyword: keyword, source: $('#mm-search-platform').val(),
+                limit: 12, with_lyric: withLyric
+            }),
+            success: function (res) {
+                const box = $('#mm-search-results').empty();
+                const items = (res && res.items || []);
+                if (!items.length) { box.html('<div class="text-center text-muted py-4">未找到匹配结果</div>'); return; }
+                items.forEach(function (item) {
+                    const row = $('<div class="d-flex align-items-center gap-2 border-bottom py-2">');
+                    const cover = item.cover
+                        ? '<img src="/api/music/lib/online_cover?url=' + encodeURIComponent(item.cover) +
+                          '" style="width:44px;height:44px;object-fit:cover;border-radius:4px;" onerror="this.style.display=\'none\'">'
+                        : '<div class="bg-light" style="width:44px;height:44px;border-radius:4px;"></div>';
+                    row.append($('<span>').html(cover));
+                    row.append($('<span class="flex-grow-1 small">').text(
+                        (item.title || '') + ' — ' + (item.artist || '') +
+                        (item.album ? ' [' + item.album + ']' : '')
+                    ));
+                    const useBtn = $('<button type="button" class="btn btn-sm btn-outline-primary">')
+                        .html('<i class="bi bi-check-lg"></i> 采用');
+                    useBtn.on('click', function () {
+                        if (searchMode === 'lyric') {
+                            $('#mm-lyric-text').val(item.lyric_text || '');
+                            notify('已填入歌词，请点击保存歌词', 'success');
+                        } else if (searchMode === 'cover') {
+                            if (!item.cover) { notify('该结果无封面', 'warning'); return; }
+                            $.ajax({
+                                url: '/api/music/lib/cover_url', method: 'POST', contentType: 'application/json',
+                                data: JSON.stringify({path: state.current.path, cover_url: item.cover}),
+                                success: function (r) {
+                                    if (r && r.success) {
+                                        // 加时间戳绕过浏览器缓存，确保显示新封面
+                                        const coverUrl = '/api/music/lib/cover_image?path=' +
+                                            encodeURIComponent(state.current.path) + '&t=' + Date.now();
+                                        $('#mm-cover-preview').attr('src', coverUrl);
+                                        // 同步更新列表中的缩略图
+                                        const row = $('#mm-song-body tr').filter(function () {
+                                            return $(this).find('.mm-row-check').attr('data-index') ==
+                                                String(state.songs.indexOf(state.current));
+                                        });
+                                        const listImg = row.find('img[src*="cover_image"]');
+                                        if (listImg.length) listImg.attr('src', coverUrl);
+                                        else if (row.length) {
+                                            row.find('td').eq(1).html('<img src="' + coverUrl +
+                                                '" alt="封面" style="width:40px;height:40px;object-fit:cover;border-radius:4px;">');
+                                        }
+                                        notify('封面已写入', 'success');
+                                    } else { notify((r && r.message) || '封面写入失败', 'error'); }
+                                },
+                                error: function () { notify('封面写入失败', 'error'); }
+                            });
+                        } else {
+                            ['title', 'artist', 'album', 'albumartist', 'year', 'genre', 'track', 'disc'].forEach(function (k) {
+                                if (item[k]) $('#mm-tag-' + k).val(item[k]);
+                            });
+                            notify('已填入标签，请点击保存标签', 'success');
+                        }
+                        if (searchModal) searchModal.hide();
+                    });
+                    row.append(useBtn);
+                    box.append(row);
+                });
+            },
+            error: function () { $('#mm-search-results').html('<div class="text-center text-danger py-4">搜索失败</div>'); },
+            complete: function () {
+                btn.prop('disabled', false).html('<i class="bi bi-search"></i> 搜索');
+            }
+        });
+    }
+
+    $('#mm-tag-search-btn').on('click', function () { openSearchModal('tag'); });
+    $('#mm-cover-search-btn').on('click', function () { openSearchModal('cover'); });
+    $('#mm-lyric-search-btn').on('click', function () { openSearchModal('lyric'); });
+    $('#mm-search-go').on('click', doOnlineSearch);
+    $('#mm-search-keyword').on('keydown', function (e) { if (e.key === 'Enter') doOnlineSearch(); });
+
+    $('#mm-tags-save').on('click', function () {
+        if (!state.current) return;
+        const tags = {};
+        ['title', 'artist', 'album', 'albumartist', 'year', 'genre', 'track', 'disc', 'comment'].forEach(function (k) {
+            tags[k] = $('#mm-tag-' + k).val();
+        });
+        $.ajax({
+            url: '/api/music/lib/tags', method: 'POST', contentType: 'application/json',
+            data: JSON.stringify({path: state.current.path, tags: tags}),
+            success: function (res) {
+                notify(res && res.success ? '标签已保存' : (res && res.message || '失败'),
+                       res && res.success ? 'success' : 'error');
+                if (res && res.success) loadSongs($('#mm-keyword').val(), true);
+            },
+            error: function () { notify('标签保存失败', 'error'); }
+        });
+    });
+
+    $('#mm-cover-save').on('click', function () {
+        if (!state.current) return;
+        const file = $('#mm-cover-file')[0].files[0];
+        if (!file) { notify('请先选择图片文件', 'warning'); return; }
+        const form = new FormData();
+        form.append('path', state.current.path);
+        form.append('cover', file);
+        $.ajax({
+            url: '/api/music/lib/cover', method: 'POST', data: form,
+            processData: false, contentType: false,
+            success: function (res) {
+                notify(res && res.success ? '封面已写入' : (res && res.message || '失败'),
+                       res && res.success ? 'success' : 'error');
+                if (res && res.success) {
+                    const coverUrl = '/api/music/lib/cover_image?path=' +
+                        encodeURIComponent(state.current.path) + '&t=' + Date.now();
+                    $('#mm-cover-preview').attr('src', coverUrl);
+                    loadSongs($('#mm-keyword').val(), true);
+                }
+            }
+        });
+    });
+
+    // ---------------- 歌词 ----------------
+    $('#mm-lyric-save').on('click', function () {
+        if (!state.current) return;
+        $.ajax({
+            url: '/api/music/lib/lyric', method: 'POST', contentType: 'application/json',
+            data: JSON.stringify({
+                path: state.current.path,
+                target: $('#mm-lyric-target').val(),
+                action: 'save',
+                lyric_text: $('#mm-lyric-text').val()
+            }),
+            success: function (res) {
+                notify(res && res.success ? '歌词已保存' : (res && res.message || '失败'),
+                       res && res.success ? 'success' : 'error');
+                if (res && res.success) loadSongs($('#mm-keyword').val(), true);
+            }
+        });
+    });
+
+    $('#mm-lyric-shift').on('click', function () {
+        if (!state.current) return;
+        $.ajax({
+            url: '/api/music/lib/lyric', method: 'POST', contentType: 'application/json',
+            data: JSON.stringify({
+                path: state.current.path,
+                target: $('#mm-lyric-target').val(),
+                action: 'shift',
+                offset_ms: Number($('#mm-lyric-offset').val() || 0)
+            }),
+            success: function (res) {
+                notify(res && res.success ? '时间轴已调整' : (res && res.message || '失败'),
+                       res && res.success ? 'success' : 'error');
+                if (res && res.success && res.song) {
+                    $('#mm-lyric-text').val(
+                        $('#mm-lyric-target').val() === 'embedded'
+                            ? (res.song.embedded_lyric || '')
+                            : (res.song.external_lyric || '')
+                    );
+                }
+            }
+        });
+    });
+
+    $('#mm-lyric-preview').on('click', function () {
+        if (!state.current) return;
+        playLocalSong(state.current);
+        if (window.MusicPlayer && MusicPlayer.isReady) {
+            MusicPlayer.setLyric($('#mm-lyric-text').val());
+        }
+    });
+
+    $('#mm-local-play').on('click', function () {
+        if (state.current) playLocalSong(state.current);
+    });
+
+    // ---------------- 搜索替换（调用音乐下载接口） ----------------
+    $('#mm-replace-search').on('click', function () {
+        if (!state.current) return;
+        const btn = $(this).prop('disabled', true).html('<span class="spinner-border spinner-border-sm"></span>');
+        const keyword = $('#mm-replace-keyword').val() ||
+            ((state.current.title || '') + ' ' + (state.current.artist || ''));
+        // 直接调用音乐下载页的搜索接口
+        $.ajax({
+            url: '/api/music/search', method: 'POST', contentType: 'application/json',
+            data: JSON.stringify({
+                keyword: keyword, source: $('#mm-replace-platform').val(),
+                type: 'song', limit: 30
+            }),
+            success: function (res) {
+                const box = $('#mm-replace-results').empty();
+                const items = (res && res.items || []).filter(function (i) { return i.type === 'song'; });
+                if (!items.length) { box.text('未找到匹配歌曲'); return; }
+                items.forEach(function (song) {
+                    const item = $('<div class="mm-replace-item border-bottom">');
+                    const row = $('<div class="d-flex align-items-center gap-2 py-2">');
+                    const cover = song.cover
+                        ? '<img src="/api/music/lib/online_cover?url=' + encodeURIComponent(song.cover) +
+                          '" style="width:36px;height:36px;object-fit:cover;border-radius:4px;" onerror="this.style.display=\'none\'">'
+                        : '<div class="bg-light" style="width:36px;height:36px;border-radius:4px;"></div>';
+                    row.append($('<span>').html(cover));
+                    // 曲名与歌手分行显示，不再把音质串挤在歌名后
+                    const info = $('<span class="flex-grow-1" style="min-width:0;">').append(
+                        $('<div class="small fw-semibold text-truncate">').text(song.title || ''),
+                        $('<div class="small text-muted text-truncate">').text(song.artist || '')
+                    );
+                    row.append(info);
+                    // 该结果专属音质下拉（与搜索结果的能力一致）
+                    const qualities = song.qualities || [{value: song.quality || '320k', label: song.quality || '320K'}];
+                    const qSelect = $('<select class="form-select form-select-sm" style="width: auto;">');
+                    qualities.forEach(function (q) {
+                        qSelect.append($('<option>').val(q.value || '320k').text(q.label || q.value || '320K'));
+                    });
+                    if (song.quality) qSelect.val(song.quality);
+                    row.append(qSelect);
+                    const preview = $('<button type="button" class="btn btn-sm btn-outline-primary">')
+                        .html('<i class="bi bi-play-fill"></i> 试听');
+                    preview.on('click', function () {
+                        if (window.MusicPlayer && MusicPlayer.isReady) {
+                            MusicPlayer.play(song, $('#mm-replace-platform').val());
+                        }
+                    });
+                    const replace = $('<button type="button" class="btn btn-sm btn-success">')
+                        .html('<i class="bi bi-arrow-repeat"></i> 下载并替换');
+                    replace.on('click', function () {
+                        if (!confirm('确认下载「' + song.title + '」并替换本地文件？此操作不可撤销。')) return;
+                        doReplace(song, $(this), qSelect.val());
+                    });
+                    row.append(preview, replace);
+                    item.append(row);
+                    box.append(item);
+                });
+            },
+            complete: function () {
+                btn.prop('disabled', false).html('<i class="bi bi-search"></i> 搜索');
+            }
+        });
+    });
+
+    function doReplace(song, btn, selectedQuality) {
+        // 在被点击的结果行下方插入行内进度条（不遮挡其它内容）
+        const item = btn.closest('.mm-replace-item');
+        let progressBox = item.find('.mm-replace-progress');
+        if (!progressBox.length) {
+            progressBox = $('<div class="mm-replace-progress px-2 pb-2" style="display:none;">' +
+                '<div class="progress mm-progress" style="height:6px;max-height:6px;overflow:hidden;">' +
+                '<div class="progress-bar bg-primary" style="width:0%;"></div></div>' +
+                '<div class="small text-muted mt-1"></div></div>');
+            item.append(progressBox);
+        }
+        progressBox.stop(true, true).show();
+        const bar = progressBox.find('.progress-bar')
+            .css('width', '0%').removeClass('bg-danger bg-success').addClass('bg-primary');
+        const text = progressBox.find('.small').text('正在创建下载任务...');
+        // 结束后延迟收起进度条，避免长时间占据结果列表
+        function finish(state, msg) {
+            bar.removeClass('bg-primary bg-danger bg-success').addClass(
+                state === 'success' ? 'bg-success' : 'bg-danger');
+            text.text(msg);
+            progressBox.delay(3000).fadeOut(400);
+        }
+        btn.prop('disabled', true);
+        const source = $('#mm-replace-platform').val();
+        const quality = selectedQuality || song.quality || '320k';
+
+        // 1) 调用标准音乐下载接口
+        $.ajax({
+            url: '/api/music/download', method: 'POST', contentType: 'application/json',
+            data: JSON.stringify({source: source, song: song, quality: quality}),
+            success: function (res) {
+                if (!res || !res.success || !res.task_id) {
+                    text.text((res && res.message) || '创建下载任务失败');
+                    btn.prop('disabled', false);
+                    return;
+                }
+                // 2) 轮询下载进度
+                const poll = function () {
+                    $.get('/api/music/download_status/' + encodeURIComponent(res.task_id), function (st) {
+                        if (!st || !st.success) { setTimeout(poll, 1000); return; }
+                        bar.css('width', (st.percent || 0) + '%');
+                        text.text('下载中：' + (st.message || st.status || ''));
+                        if (st.status === 'failed') {
+                            finish('error', '下载失败：' + (st.error || ''));
+                            notify(st.error || '下载失败', 'error');
+                            btn.prop('disabled', false);
+                            return;
+                        }
+                        if (st.status === 'success') {
+                            text.text('正在替换本地文件...');
+                            $.ajax({
+                                url: '/api/music/lib/replace_downloaded', method: 'POST',
+                                contentType: 'application/json',
+                                data: JSON.stringify({
+                                    path: state.current.path,
+                                    audio: st.audio,
+                                    lyric: st.lyric_text || st.lyric || ''
+                                }),
+                                success: function (rp) {
+                                    if (rp && rp.success) {
+                                        finish('success', '替换完成');
+                                        notify('替换完成：' + (rp.song.filename || ''), 'success');
+                                        loadSongs($('#mm-keyword').val(), true);
+                                    } else {
+                                        finish('error', (rp && rp.message) || '替换失败');
+                                        notify((rp && rp.message) || '替换失败', 'error');
+                                    }
+                                    btn.prop('disabled', false);
+                                },
+                                error: function () {
+                                    finish('error', '替换失败');
+                                    notify('替换失败', 'error');
+                                    btn.prop('disabled', false);
+                                }
+                            });
+                            return;
+                        }
+                        setTimeout(poll, 800);
+                    });
+                };
+                poll();
+            },
+            error: function () {
+                text.text('创建下载任务失败');
+                btn.prop('disabled', false);
+            }
+        });
+    }
+
+    // ---------------- 批量重命名 ----------------
+    $('#mm-batch-rename').on('click', function () {
+        if (!state.selected.size) { notify('请先勾选要重命名的歌曲', 'warning'); return; }
+        $('#mm-batch-count').text('已选择 ' + state.selected.size + ' 首歌曲');
+        $('#mm-batch-progress').hide();
+        new bootstrap.Modal(document.getElementById('mm-batch-modal')).show();
+    });
+
+    $('#mm-batch-confirm').on('click', function () {
+        const btn = $(this).prop('disabled', true);
+        const items = Array.from(state.selected).map(function (idx) {
+            const s = state.songs[idx];
+            return {path: s.path, title: s.title, artist: s.artist, album: s.album, track: s.track};
+        });
+        $('#mm-batch-progress').show();
+        $('#mm-batch-status').text('正在重命名...');
+        $.ajax({
+            url: '/api/music/lib/rename/batch', method: 'POST', contentType: 'application/json',
+            data: JSON.stringify({items: items, template: $('#mm-batch-template').val()}),
+            success: function (res) {
+                const msg = '成功 ' + (res.renamed || 0) + ' 首，失败 ' + (res.failed || 0) + ' 首';
+                $('#mm-batch-status').text(msg);
+                $('#mm-batch-bar').css('width', '100%').addClass('bg-success');
+                notify(msg, res && res.failed ? 'warning' : 'success');
+                loadSongs($('#mm-keyword').val());
+            },
+            complete: function () { btn.prop('disabled', false); }
+        });
+    });
+
+    // 初始化
+    loadDirs();
+    loadSongs('');
+})();
+</script>
+
+{% endblock %}

@@ -242,6 +242,11 @@
 
     /** 拉取播放地址 */
     function resolveUrl(song, source, callback) {
+        // 本地歌曲等场景已提供直链，直接使用，不再走洛雪音源
+        if (song && song.url) {
+            callback(null, song.url);
+            return;
+        }
         var xhr = new XMLHttpRequest();
         xhr.open('POST', '/api/music/url', true);
         xhr.setRequestHeader('Content-Type', 'application/json');
@@ -275,6 +280,11 @@
 
     /** 拉取歌词 */
     function fetchLyric(song, source) {
+        // 本地歌曲已带歌词文本，直接注入
+        if (song && typeof song.lyric_text === 'string') {
+            setLyric(song.lyric_text);
+            return;
+        }
         var xhr = new XMLHttpRequest();
         xhr.open('POST', '/api/music/lyric', true);
         xhr.setRequestHeader('Content-Type', 'application/json');

@@ -110,7 +110,7 @@
                                     {% endif %}
                                     
                                     <!-- 按指定顺序显示媒体库目录 -->
-                                    {% set media_dirs_order = ['movies_path', 'episodes_path', 'anime_path', 'variety_path', 'unknown_path'] %}
+                                    {% set media_dirs_order = ['movies_path', 'episodes_path', 'anime_path', 'variety_path', 'unknown_path', 'music_lib_dirs'] %}
                                     
                                     <!-- 显示媒体目录 -->
                                     {% for key in media_dirs_order %}
@@ -135,9 +135,12 @@
                                         {% endif %}
                                     {% endfor %}
                                 </div>
+                                <div class="form-text mt-2">
+                                    <i class="bi bi-info-circle me-1"></i>歌曲目录用于「音乐管理」页面扫描本地歌曲，可添加多个目录（用分号分隔）；点击文件夹按钮可依次追加。
+                                </div>
                             </div>
                         </div>
-                    </div>                 
+                    </div>
 
                     <!-- 豆瓣设置 -->
                     <div class="col-12">
@@ -1592,7 +1595,17 @@
     // 选择目录按钮事件
     $('#selectDirectoryBtn').on('click', function() {
         if (targetInputId) {
-            $('#' + targetInputId).val($('#currentPath').val());
+            var pickedPath = $('#currentPath').val();
+            if (targetInputId === 'music_lib_dirs') {
+                // 歌曲目录支持多个：追加而不覆盖
+                var existing = ($('#music_lib_dirs').val() || '')
+                    .split(';').map(function(s) { return s.trim(); })
+                    .filter(function(s) { return s; });
+                if (existing.indexOf(pickedPath) < 0) existing.push(pickedPath);
+                $('#music_lib_dirs').val(existing.join(';'));
+            } else {
+                $('#' + targetInputId).val(pickedPath);
+            }
             bootstrap.Modal.getInstance(document.getElementById('directorySelectorModal')).hide();
         }
     });

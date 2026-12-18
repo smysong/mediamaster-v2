@@ -25,6 +25,7 @@ import json
 import glob
 import threading
 import uuid
+import tempfile
 from collections import deque
 
 # Ensure runtime directories exist (Windows maps '/tmp' to 'C:\\tmp')
@@ -1354,6 +1355,7 @@ def _load_music_config():
         "music_download_lyric",
         "music_file_overwrite_option",
         "music_qs_cookie",
+        "music_lib_dirs",
     ):
         row = db.execute('SELECT VALUE FROM CONFIG WHERE OPTION = ?', (key,)).fetchone()
         config[key] = row['VALUE'] if row and row['VALUE'] is not None else ""
@@ -1690,6 +1692,7 @@ def api_music_download():
             'filename': None,
             'audio': None,
             'lyric': None,
+            'lyric_text': None,
             'error': None,
             'created_at': time.time(),
         }
@@ -1745,6 +1748,7 @@ def api_music_download():
                        filename=result.get('filename'),
                        audio=result.get('audio'),
                        lyric=result.get('lyric'),
+                       lyric_text=lyric_text or None,
                        size=result.get('size'))
             except Exception as exc:
                 logger.error(f"音乐下载失败: {exc}")
@@ -1886,6 +1890,481 @@ def api_music_download_status(task_id):
     if not task:
         return jsonify({'success': False, 'message': '下载任务不存在或已过期'}), 404
     return jsonify({'success': True, **task})
+
+
+# ==================== 本地音乐管理 ====================
+
+def _music_library():
+    """构造本地音乐库。"""
+    from music_library import MusicLibrary
+    return MusicLibrary(_load_music_config())
+
+
+def _set_config_option(key, value):
+    """写入单个配置项（不存在则插入）。"""
+    db = get_db()
+    row = db.execute('SELECT ID FROM CONFIG WHERE OPTION = ?', (key,)).fetchone()
+    if row:
+        db.execute('UPDATE CONFIG SET VALUE = ? WHERE OPTION = ?', (value, key))
+    else:
+        db.execute('INSERT INTO CONFIG (OPTION, VALUE) VALUES (?, ?)', (key, value))
+    db.commit()
+
+
+def _save_uploaded_file(file_storage, suffix="", prefix="mm_upload_"):
+    """保存上传文件到临时目录，返回绝对路径。"""
+    if not file_storage or not file_storage.filename:
+        raise ValueError("未选择文件")
+    filename = file_storage.filename
+    ext = os.path.splitext(filename)[1].lower()
+    if suffix and ext not in suffix:
+        raise ValueError(f"不支持的文件类型: {ext}")
+    fd, path = tempfile.mkstemp(prefix=prefix, suffix=ext or suffix[0] if suffix else "")
+    with os.fdopen(fd, "wb") as handle:
+        file_storage.save(handle)
+    return path
+
+
+@app.route('/music/manage')
+@login_required
+def music_manage_page():
+    """本地音乐管理页面。"""
+    nickname = session.get('nickname')
+    avatar_url = session.get('avatar_url')
+    logger.info(f"用户 {nickname} 访问音乐管理页面")
+    return render_template('music_manage.html', nickname=nickname,
+                           avatar_url=avatar_url, version=APP_VERSION)
+
+
+@app.route('/api/music/lib/dirs', methods=['GET', 'POST'])
+@login_required
+def api_music_lib_dirs():
+    """读取 / 添加 / 删除歌曲目录。"""
+    try:
+        from music_library import load_library_dirs, save_library_dirs, _normalize_dir
+        current = load_library_dirs(_load_music_config())
+        if request.method == 'GET':
+            return jsonify({'success': True, 'dirs': current})
+        payload = request.get_json(silent=True) or {}
+        action = (payload.get('action') or 'add').strip().lower()
+        if action == 'add':
+            path = _normalize_dir(payload.get('path'))
+            if not path:
+                return jsonify({'success': False, 'message': '目录路径不能为空'}), 400
+            if not os.path.isdir(path):
+                return jsonify({'success': False, 'message': '目录不存在或不可访问'}), 400
+            if path not in current:
+                current.append(path)
+                _set_config_option('music_lib_dirs', save_library_dirs(current))
+        elif action == 'remove':
+            path = _normalize_dir(payload.get('path'))
+            current = [p for p in current if p != path]
+            _set_config_option('music_lib_dirs', save_library_dirs(current))
+        elif action == 'clear':
+            _set_config_option('music_lib_dirs', '[]')
+            current = []
+        else:
+            return jsonify({'success': False, 'message': '不支持的操作'}), 400
+        return jsonify({'success': True, 'dirs': current})
+    except Exception as e:
+        logger.error(f"音乐目录管理失败: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/music/lib/songs', methods=['GET'])
+@login_required
+def api_music_lib_songs():
+    """扫描本地歌曲列表。"""
+    try:
+        keyword = (request.args.get('keyword') or '').strip()
+        limit = max(1, min(int(request.args.get('limit') or 2000), 5000))
+        songs = _music_library().scan(keyword=keyword, limit=limit)
+        return jsonify({'success': True, 'songs': songs, 'count': len(songs)})
+    except Exception as e:
+        logger.error(f"扫描本地歌曲失败: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/music/lib/song', methods=['GET'])
+@login_required
+def api_music_lib_song():
+    """取单首歌曲详情（标签、歌词、封面状态）。"""
+    try:
+        path = (request.args.get('path') or '').strip()
+        song = _music_library().get_song(path)
+        return jsonify({'success': True, 'song': song})
+    except Exception as e:
+        logger.error(f"读取歌曲详情失败: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/music/lib/online_search', methods=['POST'])
+@login_required
+def api_music_lib_online_search():
+    """在线搜索候选歌曲，供编辑标签/封面/歌词时选择。
+
+    body: {keyword, source, limit, with_lyric}
+    每条结果含：基础标签、封面 URL、音质列表、可选歌词、扩展标签元数据。
+    """
+    try:
+        payload = request.get_json(silent=True) or {}
+        keyword = (payload.get('keyword') or '').strip()
+        source = (payload.get('source') or 'wy').strip()
+        limit = max(1, min(int(payload.get('limit') or 10), 30))
+        with_lyric = bool(payload.get('with_lyric'))
+        if not keyword:
+            return jsonify({'success': False, 'message': '请输入关键词'}), 400
+
+        config = _load_music_config()
+        searcher = _music_searcher(config)
+        cookie = config.get('music_qs_cookie') or None
+        items = searcher.search(source, keyword, limit=limit,
+                                cookie=cookie, search_type='song')
+
+        # 音质列表（与搜索页一致）
+        manager = None
+        sources = {}
+        try:
+            manager = _music_source_manager()
+            sources = manager.ensure_ready() or {}
+        except Exception as exc:
+            logger.warning(f"读取洛雪音质声明失败: {exc}")
+        from music_source import DEFAULT_QUALITY_OPTIONS, QUALITY_LABELS
+        fallback_values = DEFAULT_QUALITY_OPTIONS.get(source, ["128k", "320k", "flac"])
+        fallback_options = [
+            {"value": q, "label": QUALITY_LABELS.get(q, q.upper())}
+            for q in fallback_values
+        ]
+
+        from music_search import PLATFORM_LABELS
+        for item in items:
+            item['source_name'] = PLATFORM_LABELS.get(item.get('source'), item.get('source', ''))
+            item['qualities'] = (
+                manager.quality_options(source, item, sources=sources)
+                if manager is not None else fallback_options
+            )
+            item['quality'] = (
+                '320k' if any(o.get('value') == '320k' for o in item['qualities'])
+                else (item['qualities'][0].get('value') if item['qualities'] else '320k')
+            )
+            # 扩展标签元数据
+            try:
+                meta = searcher.song_meta(source, item) or {}
+            except Exception:
+                meta = {}
+            for key in ('year', 'track', 'disc', 'genre', 'albumartist'):
+                if meta.get(key) and not item.get(key):
+                    item[key] = meta[key]
+            # 歌词（按需）
+            if with_lyric:
+                try:
+                    item['lyric_text'] = searcher.lyric(source, item) or ''
+                except Exception:
+                    item['lyric_text'] = ''
+
+        return jsonify({'success': True, 'items': items, 'count': len(items)})
+    except Exception as e:
+        logger.error(f"在线搜索候选失败: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/music/lib/online_cover', methods=['GET'])
+@login_required
+def api_music_lib_online_cover():
+    """代理获取在线封面图片（解决跨域与防盗链），返回图片字节。"""
+    try:
+        import requests as _requests
+        url = (request.args.get('url') or '').strip()
+        if not url.startswith(('http://', 'https://')):
+            return jsonify({'success': False, 'message': '无效的封面地址'}), 400
+        resp = _requests.get(url, timeout=(10, 20), headers={
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                          '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            'Referer': 'https://music.163.com/',
+        })
+        if resp.status_code != 200 or not resp.content:
+            return jsonify({'success': False, 'message': '封面下载失败'}), 400
+        from music_downloader import guess_image_mime
+        from flask import Response
+        return Response(resp.content, mimetype=guess_image_mime(resp.content))
+    except Exception as e:
+        logger.error(f"获取在线封面失败: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/music/lib/tags', methods=['POST'])
+@login_required
+def api_music_lib_tags():
+    """保存音频标签。"""
+    try:
+        payload = request.get_json(silent=True) or {}
+        song = _music_library().save_tags(payload.get('path'), payload.get('tags') or {})
+        return jsonify({'success': True, 'song': song})
+    except Exception as e:
+        logger.error(f"保存标签失败: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/music/lib/lyric', methods=['POST'])
+@login_required
+def api_music_lib_lyric():
+    """保存歌词（内嵌或外置）或平移时间轴。"""
+    try:
+        payload = request.get_json(silent=True) or {}
+        library = _music_library()
+        path = payload.get('path')
+        target = (payload.get('target') or 'external').strip().lower()
+        action = (payload.get('action') or 'save').strip().lower()
+        if action == 'shift':
+            song = library.shift_lyric(path, target, int(payload.get('offset_ms') or 0))
+        else:
+            song = library.save_lyric(path, target, payload.get('lyric_text') or "")
+        return jsonify({'success': True, 'song': song})
+    except Exception as e:
+        logger.error(f"保存歌词失败: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/music/lib/cover', methods=['POST'])
+@login_required
+def api_music_lib_cover():
+    """上传图片并写入内嵌封面。"""
+    temp_path = ""
+    try:
+        path = (request.form.get('path') or '').strip()
+        uploaded = request.files.get('cover')
+        temp_path = _save_uploaded_file(
+            uploaded, suffix={'.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif'},
+            prefix='mm_cover_',
+        )
+        song = _music_library().save_cover(path, temp_path)
+        return jsonify({'success': True, 'song': song})
+    except Exception as e:
+        logger.error(f"保存封面失败: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+
+@app.route('/api/music/lib/rename', methods=['POST'])
+@login_required
+def api_music_lib_rename():
+    """重命名单个音频文件（外置歌词同步改名）。"""
+    try:
+        payload = request.get_json(silent=True) or {}
+        path = _music_library().rename(payload.get('path'), payload.get('new_filename'))
+        return jsonify({'success': True, 'path': path})
+    except Exception as e:
+        logger.error(f"重命名失败: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/music/lib/rename/batch', methods=['POST'])
+@login_required
+def api_music_lib_rename_batch():
+    """按命名模板批量重命名。"""
+    try:
+        payload = request.get_json(silent=True) or {}
+        result = _music_library().batch_rename(
+            payload.get('items') or [],
+            payload.get('template') or '{artist} - {title}',
+        )
+        return jsonify({'success': True, **result})
+    except Exception as e:
+        logger.error(f"批量重命名失败: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/music/lib/replace', methods=['POST'])
+@login_required
+def api_music_lib_replace():
+    """用搜索到的版本替换本地歌曲（用户手动确认后触发）。"""
+    try:
+        payload = request.get_json(silent=True) or {}
+        local_path = (payload.get('path') or '').strip()
+        source = (payload.get('source') or 'wy').strip()
+        song = dict(payload.get('song') or {})
+        quality = (payload.get('quality') or '320k').strip()
+
+        if not local_path:
+            return jsonify({'success': False, 'message': '缺少本地歌曲路径'}), 400
+        if not song.get('id'):
+            return jsonify({'success': False, 'message': '缺少替换歌曲信息'}), 400
+
+        library = _music_library()
+        config = _load_music_config()
+        task_id = str(uuid.uuid4())
+        task = {
+            'id': task_id, 'status': 'pending', 'percent': 0,
+            'message': '等待开始', 'path': local_path,
+            'error': None, 'created_at': time.time(),
+        }
+        with music_download_tasks_lock:
+            music_download_tasks[task_id] = task
+
+        def update(status, percent, message, **extra):
+            with music_download_tasks_lock:
+                task.update(status=status, percent=percent, message=message, **extra)
+
+        # 依赖必须在请求上下文内构造好（get_db 依赖 Flask app/request context），
+        # 后台线程里不能再调用 _load_music_config / _music_source_manager。
+        from music_downloader import MusicDownloader as MD
+        dl = MD(config)
+        sm = _music_source_manager()
+        searcher = _music_searcher(config)
+
+        def worker():
+            try:
+                update('resolving', 10, '正在解析新版本地址')
+                update('downloading', 40, '正在下载并替换本地文件')
+                result_song = library.replace(
+                    local_path, source, song, quality, dl, sm, searcher
+                )
+                update('success', 100, '替换完成',
+                       song=result_song, filename=result_song.get('filename'))
+            except Exception as exc:
+                logger.error(f"替换本地歌曲失败: {exc}")
+                update('failed', 0, '替换失败', error=str(exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+        return jsonify({'success': True, 'task_id': task_id, 'message': '替换任务已创建'})
+    except Exception as e:
+        logger.error(f"创建替换任务失败: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/music/lib/replace_downloaded', methods=['POST'])
+@login_required
+def api_music_lib_replace_downloaded():
+    """把已下载的音乐替换到本地源文件位置。
+
+    前端先调用 /api/music/download 完成下载，拿到 task_id 后轮询
+    /api/music/download_status/<task_id> 得到 audio/lyric 路径，
+    再调用本接口完成替换（保留源文件名，仅扩展名可不同）。
+    """
+    try:
+        payload = request.get_json(silent=True) or {}
+        local_path = (payload.get('path') or '').strip()
+        downloaded_audio = (payload.get('audio') or '').strip()
+        downloaded_lyric = (payload.get('lyric') or '').strip()
+
+        if not local_path:
+            return jsonify({'success': False, 'message': '缺少本地歌曲路径'}), 400
+        if not downloaded_audio:
+            return jsonify({'success': False, 'message': '缺少已下载的音频路径'}), 400
+
+        song = _music_library().replace_from_download(
+            local_path, downloaded_audio, downloaded_lyric
+        )
+        return jsonify({'success': True, 'song': song})
+    except Exception as e:
+        logger.error(f"替换已下载音乐失败: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/music/lib/cover_url', methods=['POST'])
+@login_required
+def api_music_lib_cover_url():
+    """从在线封面 URL 下载并写入本地歌曲的内嵌封面。"""
+    temp_path = ""
+    try:
+        payload = request.get_json(silent=True) or {}
+        path = (payload.get('path') or '').strip()
+        cover_url = (payload.get('cover_url') or '').strip()
+        if not cover_url.startswith(('http://', 'https://')):
+            return jsonify({'success': False, 'message': '无效的封面地址'}), 400
+
+        import requests as _requests
+        resp = _requests.get(cover_url, timeout=(10, 20), headers={
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                          '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            'Referer': 'https://music.163.com/',
+        })
+        if resp.status_code != 200 or not resp.content:
+            return jsonify({'success': False, 'message': '封面下载失败'}), 400
+        if len(resp.content) > 5 * 1024 * 1024:
+            return jsonify({'success': False, 'message': '封面图片不能超过 5MB'}), 400
+
+        fd, temp_path = tempfile.mkstemp(prefix="mm_cover_", suffix=".img")
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(resp.content)
+        song = _music_library().save_cover(path, temp_path)
+        return jsonify({'success': True, 'song': song})
+    except Exception as e:
+        logger.error(f"在线封面写入失败: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+
+@app.route('/api/music/lib/cover_image', methods=['GET'])
+@login_required
+def api_music_lib_cover_image():
+    """提取本地歌曲的内嵌封面，返回图片字节。"""
+    try:
+        from music_library import _resolve_audio_path
+        library = _music_library()
+        path = (request.args.get('path') or '').strip()
+        full = _resolve_audio_path(path, library.dirs)
+        if not full or not os.path.isfile(full):
+            abort(404)
+
+        ext = os.path.splitext(full)[1].lower()
+        data = b""
+        if ext in (".mp3", ".wav"):
+            from mutagen.id3 import ID3
+            tags = ID3(full)
+            for key in tags.keys():
+                if key.startswith("APIC"):
+                    data = tags[key].data
+                    break
+        elif ext == ".flac":
+            from mutagen.flac import FLAC
+            pictures = FLAC(full).pictures
+            if pictures:
+                data = pictures[0].data
+        elif ext in (".m4a", ".mp4", ".aac", ".alac", ".m4b"):
+            from mutagen.mp4 import MP4
+            covers = MP4(full).get("covr") or []
+            if covers:
+                data = bytes(covers[0])
+        if not data:
+            abort(404)
+
+        from flask import Response
+        return Response(data, mimetype="image/jpeg")
+    except Exception as e:
+        logger.error(f"读取封面图片失败: {e}")
+        abort(404)
+
+
+@app.route('/api/music/local_play', methods=['GET'])
+@login_required
+def api_music_local_play():
+    """流式返回本地音频，供试听与对比。"""
+    try:
+        from music_library import _normalize_dir
+        library = _music_library()
+        path = (request.args.get('path') or '').strip()
+        full = os.path.abspath(path)
+        allowed = [_normalize_dir(d) for d in library.dirs]
+        if not allowed or not any(full.startswith(root + os.sep) for root in allowed):
+            return jsonify({'success': False, 'message': '歌曲不在已添加目录内'}), 403
+        if not os.path.isfile(full):
+            return jsonify({'success': False, 'message': '歌曲文件不存在'}), 404
+        from flask import send_file
+        return send_file(full, conditional=True)
+    except Exception as e:
+        logger.error(f"本地试听失败: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
 
 
 # 手动搜索和下载接口
@@ -2436,7 +2915,8 @@ GROUP_MAPPING = {
         "anime_path": {"type": "text", "label": "动漫"},
         "variety_path": {"type": "text", "label": "综艺"},
         "episodes_path": {"type": "text", "label": "电视剧"},
-        "unknown_path": {"type": "text", "label": "未识别"}
+        "unknown_path": {"type": "text", "label": "未识别"},
+        "music_lib_dirs": {"type": "text", "label": "歌曲目录（多个用分号分隔）"}
     },
     "资源下载设置": {
         "preferred_resolution": {"type": "text", "label": "资源下载首选分辨率"},

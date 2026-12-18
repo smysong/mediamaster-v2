@@ -142,6 +142,12 @@
                             </a>
                         </li>
                         <li class="nav-item">
+                            <a class="nav-link {% if request.path == url_for('music_manage_page') %}active{% endif %}" href="{{ url_for('music_manage_page') }}">
+                                <i class="bi bi-music-note-list"></i>
+                                音乐管理
+                            </a>
+                        </li>
+                        <li class="nav-item">
                             <a class="nav-link {% if request.path == url_for('service_control') %}active{% endif %}" href="{{ url_for('service_control') }}">
                                 <i class="bi bi-list-task"></i>
                                 服务控制
@@ -817,6 +823,21 @@
             });
         }
 
+        function collapseSidebarOnMobile() {
+            if (window.innerWidth > 768) return;
+            var sidebar = document.getElementById('sidebarMenu');
+            if (!sidebar) return;
+            // 软导航不会触发整页跳转，需手动关闭 offcanvas 抽屉并清理遮罩
+            var instance = window.bootstrap && bootstrap.Offcanvas.getInstance(sidebar);
+            if (instance) {
+                instance.hide();
+            } else {
+                sidebar.classList.remove('show');
+                document.querySelectorAll('.offcanvas-backdrop').forEach(function (node) { node.remove(); });
+                document.body.classList.remove('offcanvas-backdrop-shown');
+            }
+        }
+
         function applyActive(path) {
             document.querySelectorAll('#sidebarMenu .nav-link').forEach(function (link) {
                 var href = link.getAttribute('href');
@@ -879,6 +900,7 @@
             try { url = new URL(href, location.href); } catch (e) { return; }
             if (url.origin !== location.origin) return;
             event.preventDefault();
+            collapseSidebarOnMobile();
             if (url.pathname === location.pathname && url.search === location.search) {
                 window.scrollTo(0, 0);
                 return;
