@@ -267,10 +267,17 @@ class DouBanRSSParser:
         """
         cursor = self.db_connection.cursor()
         try:
-            for table in ('RSS_MOVIES', 'RSS_TVS', 'MISS_MOVIES', 'MISS_TVS'):
+            for table in ('RSS_MOVIES', 'RSS_TVS'):
                 cursor.execute(f'DELETE FROM {table}')
+            for table in ('MISS_MOVIES', 'MISS_TVS'):
+                cursor.execute(
+                    f"DELETE FROM {table} "
+                    f"WHERE douban_id IS NOT NULL "
+                    f"AND TRIM(douban_id) != '' "
+                    f"AND LOWER(TRIM(douban_id)) NOT LIKE 'manual%'"
+                )
             self.db_connection.commit()
-            logging.info("已清空豆瓣订阅及待下载队列（RSS_MOVIES/RSS_TVS/MISS_MOVIES/MISS_TVS）")
+            logging.info("已清空豆瓣来源的订阅及待下载队列（保留手动/搜索订阅）")
         except sqlite3.Error as e:
             self.db_connection.rollback()
             logging.error(f"清空豆瓣订阅数据失败: {e}")
